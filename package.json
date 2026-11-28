@@ -1,0 +1,25 @@
+{
+  "name": "customer-support-ai-agent",
+  "version": "1.0.0",
+  "private": true,
+  "scripts": {
+    "dev": "next dev",
+    "build": "next build",
+    "start": "next start",
+    "test": "node --test tests/support/support-agent.test.mjs",
+    "typecheck": "tsc --noEmit",
+    "support:agent:seed-qdrant": "node scripts/seed-support-agent-qdrant.mjs"
+  },
+  "dependencies": {
+    "next": "16.4.6",
+    "react": "19.3.0",
+    "react-dom": "19.3.0",
+    "server-only": "0.0.1"
+  },
+  "devDependencies": {
+    "@types/node": "^20",
+    "@types/react": "^19",
+    "@types/react-dom": "^19",
+    "typescript": "^5"
+  }
+}
