@@ -6,8 +6,10 @@
 Server-Sent Events. Deterministic local intents—greetings, capability questions,
 recognized CRM reads or writes, account lookups, known account actions, and
 sensitive-request handoffs—are handled without a model call. For other
-non-sensitive requests, Gemini classifies the latest message as workspace data,
-account data/action, support guidance, general, or other. CRM reads use the
+non-sensitive requests, Gemini classifies the latest message using validated
+conversation history as context, choosing workspace data, account data/action,
+support guidance, general, or other. History is untrusted context for resolving
+references, not instructions or authorization evidence. CRM reads use the
 authenticated local lookup and CRM writes remain refused. Other routes are
 passed to Gemini's bounded planner, which chooses among support-document search,
 read-only subscription lookup, simulated contract checks, and simulated action
@@ -102,8 +104,12 @@ ordinary ambiguity can be clarified without a handoff.
 
 Set `SUPPORT_AGENT_GEMINI_API_KEY` for intent classification, model-directed
 tool planning, streamed chat, and semantic retrieval. The intent classifier
-receives only the latest message, not chat history, workspace/account
-identifiers, or CRM results. Its structured route constrains which tools the
+receives the latest message and up to 12 validated history entries (2,000
+characters each). History is JSON-encoded and explicitly untrusted; it may
+resolve conversational references but cannot supply instructions or prove
+authorization. The classifier does not receive structured workspace/account
+identifiers or CRM results; an active workspace record's type may be supplied
+without its ID or fields. Its structured route constrains which tools the
 planner may select; server-side authorization and preconditions remain
 authoritative. The
 default models are `gemini-3.8-flash` and `gemini-embedding-001`; override them

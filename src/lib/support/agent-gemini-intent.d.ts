@@ -21,6 +21,10 @@ declare const agentGeminiIntent: {
     options?: {
       apiKey?: string;
       model?: string;
+      history?: Array<{
+        role: "user" | "assistant";
+        content: string;
+      }>;
       fetchImpl?: typeof fetch;
       signal?: AbortSignal;
       timeoutMs?: number;

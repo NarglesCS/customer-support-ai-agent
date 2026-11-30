@@ -524,7 +524,10 @@ function createIntentClassifier(
   return (
     message: string,
     signal?: AbortSignal,
-    context?: { activeWorkspaceReferenceType: "projects" | "leads" | null },
+    context?: {
+      history: HistoryMessage[];
+      activeWorkspaceReferenceType: "projects" | "leads" | null;
+    },
   ) => {
     if (simulation === "llm_timeout") {
       throw new SupportAgentProviderError("upstream_timeout");
@@ -535,6 +538,7 @@ function createIntentClassifier(
     return classifyGeminiIntent(message, {
       apiKey: geminiSettings.apiKey,
       model: geminiSettings.chatModel,
+      history: context?.history,
       signal,
       activeWorkspaceReferenceType: context?.activeWorkspaceReferenceType ?? null,
     });

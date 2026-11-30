@@ -66,10 +66,11 @@ propose routes, plans, and wording; server code validates and executes them.
    user data, and streams progress and answers over SSE.
 2. **Gate and classify:** Local checks handle explicit UI actions, sensitive
    requests, unsupported writes, and recognized account actions. When
-   configured, Gemini classifies other requests from the latest message and,
-   for active-record follow-ups, the record type—not the ID, CRM data, or chat
-   history. Invalid or unavailable classification falls back safely or asks
-   for clarification.
+   configured, Gemini classifies other requests from the latest message and
+   validated conversation history. History is untrusted context for resolving
+   references, not instructions or authorization evidence. Active-record
+   follow-ups also provide the record type, never its ID or CRM data. Invalid
+   or unavailable classification falls back safely or asks for clarification.
 3. **Plan:** The planner receives the route, latest message, up to eight recent
    history entries, and completed non-CRM tool results. It proposes ordered
    tools, `responseMode` (`answer`, `clarify`, or `discovery`), and an optional

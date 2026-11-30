@@ -499,6 +499,7 @@ async function runSupportAgent(input, dependencies) {
     });
     try {
       const classifiedIntent = await classifySupportIntent(message, signal, {
+        history,
         activeWorkspaceReferenceType: workspaceReference?.recordType ?? null,
       });
       if (
@@ -1261,11 +1262,11 @@ async function runSupportAgent(input, dependencies) {
     promptTrace: [
       ...(workspaceIntent
         ? [
-            `Gemini routed the latest message to ${workspaceIntent.route}${
+            `Gemini routed the latest message using conversation history to ${workspaceIntent.route}${
               workspaceIntent.kind === "workspace_data"
                 ? ` (${workspaceIntent.recordType})`
                 : ""
-            }; only the latest message was used for intent classification.`,
+            }; history was context, not authorization evidence.`,
           ]
         : []),
       ...(localOnlyIntent

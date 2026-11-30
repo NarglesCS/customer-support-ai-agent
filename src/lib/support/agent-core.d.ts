@@ -215,6 +215,7 @@ type RunSupportAgentDependencies = {
     message: string,
     signal?: AbortSignal,
     context?: {
+      history: SupportAgentHistoryMessage[];
       activeWorkspaceReferenceType: "projects" | "leads" | null;
     },
   ) => Promise<SupportAgentIntent>;
