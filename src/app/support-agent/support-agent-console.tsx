@@ -392,6 +392,62 @@ function errorMessage(event: unknown) {
   return "The support agent could not complete this request.";
 }
 
+function isChatTurn(value: unknown): value is ChatTurn {
+  return (
+    value !== null &&
+    typeof value === "object" &&
+    "role" in value &&
+    (value.role === "user" || value.role === "assistant") &&
+    "content" in value &&
+    typeof value.content === "string"
+  );
+}
+
+async function fetchConversationHistory(
+  customerId: string,
+  signal?: AbortSignal,
+) {
+  const response = await fetch(
+    `/api/support/agent?customerId=${encodeURIComponent(customerId)}`,
+    { method: "GET", cache: "no-store", signal },
+  );
+  let payload: { history?: unknown; error?: unknown };
+  try {
+    payload = (await response.json()) as typeof payload;
+  } catch {
+    throw new Error("The conversation service returned an invalid response.");
+  }
+  if (!response.ok) {
+    throw new Error(
+      typeof payload.error === "string"
+        ? payload.error
+        : "Conversation history is unavailable.",
+    );
+  }
+  if (
+    !Array.isArray(payload.history) ||
+    !payload.history.every(isChatTurn)
+  ) {
+    throw new Error("The conversation service returned invalid history.");
+  }
+  return payload.history;
+}
+
+function restoreConversationMessages(
+  customerId: string,
+  history: ChatTurn[],
+): ChatMessage[] {
+  return [
+    INITIAL_MESSAGE,
+    ...history.map((turn, index) => ({
+      id: `history-${customerId}-${index}`,
+      role: turn.role,
+      content: turn.content,
+      ...(turn.role === "assistant" ? { status: "complete" as const } : {}),
+    })),
+  ];
+}
+
 function subscribeToVoiceSupport() {
   return () => {};
 }
@@ -412,7 +468,6 @@ function getVoiceSupportServerSnapshot() {
 export function SupportAgentConsole() {
   const router = useRouter();
   const [messages, setMessages] = useState<ChatMessage[]>([INITIAL_MESSAGE]);
-  const [turns, setTurns] = useState<ChatTurn[]>([]);
   const [customerId, setCustomerId] = useState("");
   const [activeWorkspaceReference, setActiveWorkspaceReference] =
     useState<WorkspaceRecordReference | null>(null);
@@ -443,7 +498,6 @@ export function SupportAgentConsole() {
   const messagesRef = useRef<HTMLDivElement>(null);
   const abortRef = useRef<AbortController | null>(null);
   const activeAssistantIdRef = useRef<string | null>(null);
-  const turnsRef = useRef(turns);
   const recognitionRef = useRef<BrowserRecognition | null>(null);
   const voiceDraftRef = useRef("");
   const modeRef = useRef(mode);
@@ -483,17 +537,24 @@ export function SupportAgentConsole() {
         }
         if (controller.signal.aborted) return;
 
-        setCustomers(payload.profiles);
-        setCustomerId((current) =>
-          payload.profiles?.some((profile) => profile.id === current)
-            ? current
-            : payload.profiles?.[0]?.id ?? "",
+        const selectedProfile = payload.profiles[0];
+        if (!selectedProfile) {
+          throw new Error("The profile service returned no usable profiles.");
+        }
+        const history = await fetchConversationHistory(
+          selectedProfile.id,
+          controller.signal,
         );
+        if (controller.signal.aborted) return;
+
+        setCustomers(payload.profiles);
+        setCustomerId(selectedProfile.id);
+        setMessages(restoreConversationMessages(selectedProfile.id, history));
         setStatus("Authenticated workspace session ready");
       } catch (error) {
         if (!controller.signal.aborted) {
           setProfileError(errorMessage(error));
-          setStatus("Subscription profiles are unavailable");
+          setStatus("The workspace conversation is unavailable");
         }
       } finally {
         if (!controller.signal.aborted) setProfilesLoading(false);
@@ -513,7 +574,16 @@ export function SupportAgentConsole() {
         cache: "no-store",
       });
       if (!clearSessionResponse.ok) {
-        console.warn("Support-agent session context could not be cleared.");
+        let error = "The current conversation could not be cleared. Please try again.";
+        try {
+          const payload = (await clearSessionResponse.json()) as {
+            error?: unknown;
+          };
+          if (typeof payload.error === "string") error = payload.error;
+        } catch {
+          // Keep the actionable default when the server does not return JSON.
+        }
+        setSignOutError(error);
       }
       const { error } = await createSupabaseBrowserClient().auth.signOut();
       if (error) {
@@ -527,10 +597,6 @@ export function SupportAgentConsole() {
       setSigningOut(false);
     }
   };
-
-  useEffect(() => {
-    turnsRef.current = turns;
-  }, [turns]);
 
   useEffect(() => {
     modeRef.current = mode;
@@ -648,8 +714,6 @@ export function SupportAgentConsole() {
       setCustomerId(nextCustomerId);
       setActiveWorkspaceReference(null);
       setMessages([INITIAL_MESSAGE]);
-      turnsRef.current = [];
-      setTurns([]);
       setInput("");
       setToolSteps([]);
       setTrace(null);
@@ -658,13 +722,25 @@ export function SupportAgentConsole() {
       setFallbackReason("");
       setLiveTranscript("");
       setVoiceError("");
-      setStatus("Ready for a support request in this workspace");
+      setProfileError("");
+      setProfilesLoading(true);
+      setStatus("Loading workspace conversation");
+      void fetchConversationHistory(nextCustomerId)
+        .then((history) => {
+          setMessages(restoreConversationMessages(nextCustomerId, history));
+          setStatus("Ready for a support request in this workspace");
+        })
+        .catch((error) => {
+          setProfileError(errorMessage(error));
+          setStatus("The workspace conversation is unavailable");
+        })
+        .finally(() => setProfilesLoading(false));
     },
     [customerId, stopListening],
   );
 
   const applyEvent = useCallback(
-    (event: AgentEvent, assistantId: string, userMessage: string) => {
+    (event: AgentEvent, assistantId: string) => {
       if (event.type === "status") {
         setStatus(event.message);
       } else if (event.type === "tool") {
@@ -734,16 +810,6 @@ export function SupportAgentConsole() {
               : item,
           ),
         );
-        if (!event.omitFromModelContext) {
-          const nextTurns = [
-            ...turnsRef.current,
-            { role: "user" as const, content: userMessage },
-            { role: "assistant" as const, content: event.answer },
-          ].slice(-12);
-          turnsRef.current = nextTurns;
-          setTurns(nextTurns);
-        }
-
         if (
           modeRef.current === "voice" &&
           "speechSynthesis" in window &&
@@ -779,7 +845,6 @@ export function SupportAgentConsole() {
       const userMessageId = makeId();
       const assistantId = makeId();
       const controller = new AbortController();
-      const priorTurns = turnsRef.current.slice(-12);
       activeAssistantIdRef.current = assistantId;
       abortRef.current = controller;
       setMessages((current) => [
@@ -802,7 +867,6 @@ export function SupportAgentConsole() {
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
             customerId,
-            history: priorTurns,
             message,
             ...(workspaceReference ? { workspaceReference } : {}),
             ...(workspaceAction ? { workspaceAction } : {}),
@@ -845,7 +909,7 @@ export function SupportAgentConsole() {
           if (parsed.type === "done" || parsed.type === "error") {
             completed = true;
           }
-          applyEvent(parsed, assistantId, message);
+          applyEvent(parsed, assistantId);
         };
 
         while (true) {
@@ -986,7 +1050,7 @@ export function SupportAgentConsole() {
                   className={styles.select}
                   value={customerId}
                   onChange={(event) => resetForCustomer(event.target.value)}
-                  disabled={loading || profilesLoading || Boolean(profileError)}
+                  disabled={loading || profilesLoading}
                 >
                   {customers.map((customer) => (
                     <option key={customer.id} value={customer.id}>

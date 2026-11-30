@@ -21,8 +21,11 @@ result, while server-side checks enforce authentication, ownership, and action
 preconditions. Without a Gemini key, the deterministic local router remains
 available. Tool progress, status updates, answer tokens, retrieval traces, and
 final latency/token/cost metrics are streamed to the browser. Aborting a
-request stops the stream; browser chat and voice history remains in memory for
-the active page session.
+request stops the stream. Completed chat and voice turns are stored server-side
+for the verified user, Auth session, and workspace; signing out deletes that
+session's conversation rows. Rows whose Auth session no longer exists are
+purged on a subsequent conversation access, without removing other active
+sessions.
 
 After tool execution, the server creates a structured response decision that
 controls whether the turn can be answered, needs clarification, or requires
@@ -36,15 +39,16 @@ for the same decision.
 
 Browser voice uses the Web Speech `SpeechRecognition` and `SpeechSynthesis` APIs
 when available. Speech recognition produces an editable transcript before it
-is submitted. Voice and chat share the same in-memory conversation history.
-That history is not part of the support-document index: for non-CRM turns,
-Gemini's planner can use recent non-CRM history to form a retrieval query, and
-the composer can use that same history to answer. CRM results and answers are
-omitted from model-visible history.
+is submitted. Voice and chat share server-owned conversation history. It is not
+part of the support-document index: for non-CRM turns, Gemini's planner can use
+recent non-CRM history to form a retrieval query, and the composer can use that
+same history to answer. CRM results and answers are omitted from later
+model-visible history.
 
 The local prototype uses Supabase Auth. The API verifies the signed-in session,
 then reads only active workspace memberships and their approved subscription
-fields through the user's RLS-bound session.
+fields through the user's RLS-bound session. Browser-provided history is
+ignored; the API loads prior messages from server storage.
 
 ## Retrieval and saved embeddings
 
@@ -106,15 +110,15 @@ ordinary ambiguity can be clarified without a handoff.
 
 Set `SUPPORT_AGENT_GEMINI_API_KEY` for intent classification, model-directed
 tool planning, streamed chat, and semantic retrieval. The intent classifier
-receives the latest message and up to 12 validated history entries (2,000
-characters each). History is JSON-encoded and explicitly untrusted; it may
-resolve conversational references but cannot supply instructions or prove
-authorization. The classifier does not receive structured workspace/account
-identifiers or CRM results; an active workspace record's type may be supplied
-without its ID or fields. Its structured route constrains which tools the
-planner may select; server-side authorization and preconditions remain
-authoritative. The
-default models are `gemini-3.8-flash` and `gemini-embedding-001`; override them
+receives the latest message and up to 12 recent completed messages (2,000
+characters each) loaded from server storage. History is JSON-encoded and
+explicitly untrusted; it may resolve conversational references but cannot
+supply instructions or prove authorization. The classifier does not receive
+structured workspace/account identifiers or CRM results; an active workspace
+record's type may be supplied without its ID or fields. Its structured route
+constrains which tools the planner may select; server-side authorization and
+preconditions remain authoritative. The default models are `gemini-3.8-flash`
+and `gemini-embedding-001`; override them
 with `SUPPORT_AGENT_GEMINI_MODEL` and
 `SUPPORT_AGENT_GEMINI_EMBEDDING_MODEL`. Embeddings use the
 `RETRIEVAL_DOCUMENT` and `RETRIEVAL_QUERY` task types, with 1536 output
@@ -122,11 +126,13 @@ dimensions.
 
 Keep Gemini API credentials server-side. The Supabase publishable key is
 intentionally public and is protected by authentication and database RLS; never
-use a service-role key for user-facing profile reads. Set
+use a service-role key for user-facing profile reads. Server-only conversation
+persistence requires `SUPABASE_SERVICE_ROLE_KEY`; keep it server-side and never
+add a `NEXT_PUBLIC_` prefix. Set
 `NEXT_PUBLIC_SUPABASE_URL` and `NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY` in
 `.env.local`, then restart the dev server. For Vercel, configure those public
-Supabase values in each environment used by the app. Add
-`SUPPORT_AGENT_GEMINI_API_KEY` privately in Vercel if Gemini responses and
+Supabase values and the service-role key in each environment used by the app.
+Add `SUPPORT_AGENT_GEMINI_API_KEY` privately in Vercel if Gemini responses and
 semantic query embeddings are needed; it is not included in the repository or
 deployment snapshot. The app signs in existing Fairwind users with email and
 password; it does not create accounts.
@@ -138,6 +144,14 @@ are used only on the server to resolve the membership and are not returned to
 the browser. Browser profile IDs are opaque, server-generated aliases. A user
 without an active workspace membership is denied access; there is no mock
 profile fallback.
+
+Conversation persistence is defined by
+`supabase/migrations/20261201090000_support_agent_conversation_history.sql`.
+Apply it to each Supabase environment before using the support chat. Client
+roles have no conversation-table access; server RPCs verify active workspace
+membership, serialize turns, and expose only recent model-eligible history.
+CRM turns remain visible in the transcript but are excluded from later model
+context.
 
 Subscription details and the simulated contract fixture are cached by
 authenticated Supabase session and workspace after profile loading. Later chat

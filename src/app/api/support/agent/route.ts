@@ -6,6 +6,13 @@ import {
   getSupportAgentProfiles,
   streamSupportAgent,
 } from "@/lib/support/agent.server";
+import {
+  beginSupportAgentTurn,
+  completeSupportAgentTurn,
+  deleteSupportAgentSessionConversations,
+  getSupportAgentConversationHistory,
+  type SupportAgentConversationMessage,
+} from "@/lib/support/agent-conversations.server";
 import { createSupabaseServerClient } from "@/lib/supabase/server";
 
 const MAX_BODY_BYTES = 32_000;
@@ -90,20 +97,36 @@ export async function GET(request: Request) {
         403,
       );
     }
+
+    const customerId = new URL(request.url).searchParams.get("customerId");
+    let history: SupportAgentConversationMessage[] | undefined;
+    if (customerId) {
+      const profile = profileSet.profiles.find(
+        (candidate) => candidate.id === customerId,
+      );
+      if (!profile) return jsonError("Choose a valid Fairwind workspace.", 400);
+      history = await getSupportAgentConversationHistory({
+        userId: access.context.userId,
+        sessionId: access.context.sessionId,
+        workspaceId: profile.workspaceId,
+      });
+    }
+
     return Response.json(
       {
         mode: profileSet.mode,
         profiles: profileSet.profiles.map(getPublicSupportAgentProfile),
+        ...(history ? { history } : {}),
       },
       { headers: { "Cache-Control": "no-store" } },
     );
   } catch (error) {
     console.error(
-      "Support-agent profile lookup failed:",
+      "Support-agent profile or history lookup failed:",
       error instanceof Error ? error.message : "UnknownError",
     );
     return jsonError(
-      "Your signed-in workspace subscription details are unavailable.",
+      "Your workspace profiles or conversation history are unavailable.",
       503,
     );
   }
@@ -113,10 +136,26 @@ export async function DELETE(request: Request) {
   const access = await authorizeSupportAgentRequest(request);
   if ("response" in access) return access.response;
 
-  clearSupportAgentSession(
-    access.context.userId,
-    access.context.sessionId,
-  );
+  try {
+    await deleteSupportAgentSessionConversations({
+      userId: access.context.userId,
+      sessionId: access.context.sessionId,
+    });
+    clearSupportAgentSession(
+      access.context.userId,
+      access.context.sessionId,
+    );
+  } catch (error) {
+    console.error(
+      "Support-agent sign-out cleanup failed:",
+      error instanceof Error ? error.message : "UnknownError",
+    );
+    return jsonError(
+      "The current conversation could not be cleared. Please try again.",
+      503,
+    );
+  }
+
   return new Response(null, {
     status: 204,
     headers: { "Cache-Control": "no-store" },
@@ -166,6 +205,32 @@ export async function POST(request: Request) {
   });
   if (!validation.ok) return jsonError(validation.error, 400);
 
+  const selectedProfile = profileSet.profiles.find(
+    (profile) => profile.id === validation.value.customerId,
+  );
+  if (!selectedProfile) {
+    return jsonError("Choose a valid Fairwind workspace.", 400);
+  }
+
+  let conversationTurn: Awaited<ReturnType<typeof beginSupportAgentTurn>>;
+  try {
+    conversationTurn = await beginSupportAgentTurn({
+      userId: access.context.userId,
+      sessionId: access.context.sessionId,
+      workspaceId: selectedProfile.workspaceId,
+      message: validation.value.message,
+    });
+  } catch (error) {
+    console.error(
+      "Support-agent conversation could not be started:",
+      error instanceof Error ? error.message : "UnknownError",
+    );
+    return jsonError(
+      "The support conversation could not be saved. Please try again.",
+      503,
+    );
+  }
+
   const abortController = new AbortController();
   if (request.signal.aborted) {
     abortController.abort();
@@ -176,15 +241,31 @@ export async function POST(request: Request) {
       { once: true },
     );
   }
-  const stream = streamSupportAgent(validation.value, {
-    signal: abortController.signal,
-    cancel: () => abortController.abort(),
-    profiles: profileSet.profiles,
-    profileMode: profileSet.mode,
-    sessionAccountContext:
-      profileSet.sessionContexts.get(validation.value.customerId) ?? null,
-    supabase,
-  });
+  const stream = streamSupportAgent(
+    {
+      ...validation.value,
+      history: conversationTurn.history,
+    },
+    {
+      signal: abortController.signal,
+      cancel: () => abortController.abort(),
+      profiles: profileSet.profiles,
+      profileMode: profileSet.mode,
+      sessionAccountContext:
+        profileSet.sessionContexts.get(validation.value.customerId) ?? null,
+      supabase,
+      onDone: async (answer, omitFromModelContext) => {
+        await completeSupportAgentTurn({
+          userId: access.context.userId,
+          sessionId: access.context.sessionId,
+          conversationId: conversationTurn.conversationId,
+          turnNumber: conversationTurn.turnNumber,
+          answer,
+          includeInModelContext: !omitFromModelContext,
+        });
+      },
+    },
+  );
 
   return new Response(stream, {
     headers: {

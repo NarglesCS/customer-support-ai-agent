@@ -1077,6 +1077,7 @@ export function streamSupportAgent(
     profileMode: ProfileMode;
     sessionAccountContext: SupportAgentSessionAccountContext | null;
     supabase: SupabaseServerClient;
+    onDone: (answer: string, omitFromModelContext: boolean) => Promise<void>;
   },
 ) {
   const encoder = new TextEncoder();
@@ -1101,8 +1102,22 @@ export function streamSupportAgent(
 
   return new ReadableStream<Uint8Array>({
     async start(controller) {
-      const emit = (event: unknown) => {
+      const emit = async (event: unknown) => {
         if (options.signal.aborted) return;
+        if (
+          event !== null &&
+          typeof event === "object" &&
+          "type" in event &&
+          event.type === "done" &&
+          "answer" in event &&
+          typeof event.answer === "string"
+        ) {
+          await options.onDone(
+            event.answer,
+            "omitFromModelContext" in event &&
+              event.omitFromModelContext === true,
+          );
+        }
         controller.enqueue(
           encoder.encode(`data: ${JSON.stringify(event)}\n\n`),
         );

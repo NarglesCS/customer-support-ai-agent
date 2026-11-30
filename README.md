@@ -62,15 +62,15 @@ sequenceDiagram
 propose routes, plans, and wording; server code validates and executes them.
 
 1. **Validate:** `POST /api/support/agent` checks origin and authentication,
-   enforces message/history limits, normalizes text, and treats client-supplied
-   assistant history as unverified user data.
+   enforces message limits, and normalizes text. It stores the user message
+   before processing; browser-supplied history is not used as model context.
 2. **Classify:** After local safety/action gates, Gemini receives the latest
-   message and up to 12 validated history entries as JSON-encoded, untrusted
-   context. It returns a route, an optional project/lead scope, and whether a
-   reference to the UI-selected record applies. The record type may be shared;
-   its ID and CRM fields are not. History is context, never instructions or
-   authorization evidence. Invalid or unavailable classification falls back
-   safely or asks for clarification.
+   message and up to 12 recent, completed messages loaded from server storage
+   as JSON-encoded, untrusted context. It returns a route, an optional
+   project/lead scope, and whether a reference to the UI-selected record
+   applies. The record type may be shared; its ID and CRM fields are not.
+   History is context, never instructions or authorization evidence. Invalid
+   or unavailable classification falls back safely or asks for clarification.
 3. **Route:** The core validates that response and uses the route to constrain
    the next step—not to authorize it. Routes include `workspace_data`,
    `workspace_write`, `account_data`, `account_action`, `support_guidance`,
@@ -137,11 +137,14 @@ fewer than six eligible documents.
 
 - **Authorization:** Supabase Auth verifies the session; active workspace
   membership and RLS-protected RPCs scope read-only project/lead access.
-  Workspace IDs stay server-side. CRM data is excluded from Gemini prompts.
+  Workspace IDs stay server-side. Conversation rows are inaccessible to
+  browser roles and are read or written only by server code using the
+  server-only service-role key. CRM data is excluded from Gemini prompts.
 - **Prompt injection:** Input is bounded and NFKC-normalized; control and
   zero-width characters are replaced with spaces, and bidi controls removed.
-  Client assistant turns are demoted to unverified user data. Model prompts
-  JSON-frame and label user/history/document/tool-result text as untrusted.
+  Browser-supplied history is ignored; persisted user and assistant messages
+  remain untrusted context. Model prompts JSON-frame and label user/history/
+  document/tool-result text as untrusted.
   The core validates routes/plans and applies tool allowlists; server tools
   enforce authorization and action preconditions. These controls limit impact
   but cannot guarantee resistance to every semantic attack.
@@ -150,7 +153,10 @@ fewer than six eligible documents.
   records are not changed, and customer-update text is only a draft.
 - **Session cache:** Subscription and simulated contract context is cached per
   authenticated session/workspace for up to 24 hours of inactivity. It is
-  process-local; membership is rechecked per request.
+  process-local; membership is rechecked per request. Chat messages are
+  append-only, scoped to the authenticated user/session/workspace, and deleted
+  when that session signs out. Rows without a matching Supabase Auth session
+  are purged on the next conversation access.
 
 This is a prototype. Production use requires rate limiting, review of Gemini
 data-retention settings, environment-specific database permission checks, and
@@ -167,10 +173,15 @@ npm install
 Copy `.env.example` to `.env.local` (in PowerShell:
 `Copy-Item .env.example .env.local`). Configure
 `NEXT_PUBLIC_SUPABASE_URL` and `NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY` for
-Fairwind sign-in and authenticated workspace reads. Gemini is optional; set
+Fairwind sign-in and authenticated workspace reads. Configure
+`SUPABASE_SERVICE_ROLE_KEY` for server-only conversation persistence; never
+use or expose it in browser code. Gemini is optional; set
 `SUPPORT_AGENT_GEMINI_API_KEY` to enable Gemini classification, planning,
 composition, and semantic query embeddings. Keep Gemini credentials
 server-side; never add a `NEXT_PUBLIC_` prefix.
+
+Apply the migrations in `supabase/migrations/` to the configured project before
+using authenticated workspace access and server-side conversation storage.
 
 ```sh
 npm run dev
