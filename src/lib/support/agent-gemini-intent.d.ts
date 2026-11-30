@@ -9,6 +9,7 @@ type GeminiIntent = {
     | "other";
   kind: "workspace_data" | "workspace_write" | "other";
   recordType?: "projects" | "leads" | "both";
+  useActiveWorkspaceReference: boolean;
   model: string;
   inputTokens: number | null;
   outputTokens: number | null;
@@ -23,9 +24,14 @@ declare const agentGeminiIntent: {
       fetchImpl?: typeof fetch;
       signal?: AbortSignal;
       timeoutMs?: number;
+      activeWorkspaceReferenceType?: "projects" | "leads" | null;
     },
   ): Promise<GeminiIntent>;
-  parseGeminiIntent(payload: unknown, defaultModel: string): GeminiIntent;
+  parseGeminiIntent(
+    payload: unknown,
+    defaultModel: string,
+    context?: { activeWorkspaceReferenceType?: "projects" | "leads" | null },
+  ): GeminiIntent;
 };
 
 export = agentGeminiIntent;

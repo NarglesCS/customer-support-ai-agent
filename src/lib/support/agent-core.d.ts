@@ -80,6 +80,7 @@ type SupportAgentIntent = {
     | "other";
   kind: "workspace_data" | "workspace_write" | "other";
   recordType?: "projects" | "leads" | "both";
+  useActiveWorkspaceReference?: boolean;
   model: string;
   inputTokens: number | null;
   outputTokens: number | null;
@@ -160,8 +161,6 @@ type SupportAgentPolicyTools = {
   } | null;
   isProjectCreationGapDocument(policy: unknown): boolean;
   isProjectCreationQuestion(message: string): boolean;
-  isCapabilitiesQuestion?(message: string): boolean;
-  isSimpleGreeting(message: string): boolean;
   isSensitiveRequest(message: string): boolean;
   isWorkspaceCrmWriteRequest?(message: string): boolean;
   verifyPolicyGrounding(
@@ -215,6 +214,9 @@ type RunSupportAgentDependencies = {
   classifySupportIntent?: (
     message: string,
     signal?: AbortSignal,
+    context?: {
+      activeWorkspaceReferenceType: "projects" | "leads" | null;
+    },
   ) => Promise<SupportAgentIntent>;
   dataMode?: "demo" | "authenticated";
   model?: string;

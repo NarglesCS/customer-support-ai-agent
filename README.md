@@ -25,17 +25,19 @@ flowchart LR
 
 `src/app` contains the browser experience. `POST /api/support/agent` checks
 request origin and authentication, validates bounded JSON, and streams
-Server-Sent Events. `src/lib/support/agent-core.js` handles greetings, explicit
-UI actions, and safety boundaries locally. Gemini classifies other natural-
-language requests and plans an ordered sequence from the server-provided tool
-catalog. The server executes only allowlisted tools, applies authorization and
-response-safety checks, then uses Gemini or a local renderer to produce the
+Server-Sent Events. `src/lib/support/agent-core.js` handles explicit UI actions and safety
+boundaries locally. Gemini classifies natural-language requests—including
+greetings and follow-ups—and plans an ordered sequence from the server-provided
+tool catalog. The server executes only allowlisted tools, applies authorization
+and response-safety checks, then uses Gemini or a local renderer to produce the
 answer. A model's route or tool choice never grants access.
 
-For workspace-record requests, Gemini selects an ordered plan before any CRM
-tool runs. The server executes that sequence and formats the result locally;
-it never sends CRM records back to Gemini for another planning or composition
-step.
+For workspace-record requests, Gemini classifies the requested scope and
+selects an ordered plan before broad CRM searches. For an active-chat record
+follow-up, Gemini receives only the selected record type; the server resolves
+the record identifier locally. In both paths, the server formats CRM results
+locally and never sends record contents back to Gemini for planning or
+composition.
 
 The main implementation areas are:
 
@@ -43,7 +45,7 @@ The main implementation areas are:
 | --- | --- |
 | `src/app/support-agent/` | Chat, voice, workspace result cards, quick actions, and live traces |
 | `src/app/api/support/agent/route.ts` | Origin/auth checks, request limits, workspace profile loading, and SSE |
-| `src/lib/support/agent-core.js` | Local routing, model planning, tool orchestration, and response decisions |
+| `src/lib/support/agent-core.js` | Model planning, tool orchestration, safety checks, and response decisions |
 | `src/lib/support/agent.server.ts` and `agent-crm.js` | Server-only providers, identity checks, and workspace data adapters |
 | `src/lib/support/agent-documents.js`, `agent-rag.js`, `agent-vector-store.js` | Markdown approval, chunking, retrieval, and local index |
 | `knowledge-base/customer-facing/` and `scripts/ingest-support-agent-markdown.mjs` | Curated corpus and embedding ingestion |
@@ -91,11 +93,17 @@ probability or a claim-by-claim verification of generated text.
   project and lead lookups. Workspace IDs are not sent to the browser. CRM
   records and CRM-derived answers are excluded from Gemini prompts and
   model-visible conversation history.
-- **Local-first means less model use, not less authorization.** Greetings,
-  explicit project quick actions, CRM write refusals, and sensitive handoffs
-  use deterministic local paths. Gemini selects tools for natural-language
-  requests. If intent routing is unavailable, CRM record mentions clarify
-  rather than triggering a keyword-based lookup.
+- **Local-first means less model use, not less authorization.** Explicit
+  project quick actions, guarded account-action preconditions, CRM write
+  refusals, and sensitive handoffs use local paths. Gemini selects intent and
+  tools for ordinary natural-language requests. If intent classification is
+  unavailable, the agent asks for clarification rather than guessing from
+  keywords.
+- **Input normalization is not a prompt-injection filter.** The API bounds
+  and normalizes incoming text, removes hidden control/bidirectional
+  formatting characters, and treats client-supplied assistant history as
+  unverified user data. Natural-language instructions are preserved; route
+  allowlists and server-side authorization remain the security boundaries.
 - **RAG does not contain chat history or CRM records.** Recent non-CRM chat
   history may help Gemini plan and compose a response; it is separate from the
   indexed support documents.

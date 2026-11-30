@@ -4,6 +4,10 @@ const MAX_MESSAGE_LENGTH = 3000;
 const MAX_HISTORY_ITEMS = 12;
 const MAX_HISTORY_MESSAGE_LENGTH = 2000;
 const MAX_WORKSPACE_RECORD_NUMBER = 99_999_999;
+const CONTROL_CHARACTERS = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F]/g;
+const INVISIBLE_SPACING_CHARACTERS = / ?[\u200B\u2060\uFEFF]+ ?/g;
+const INVISIBLE_FORMATTING_CHARACTERS =
+  /[\u200E\u200F\u202A-\u202E\u2066-\u2069]/g;
 const WORKSPACE_PROJECT_ACTIONS = new Set([
   "summarize",
   "attention",
@@ -27,6 +31,17 @@ function isRecord(value) {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
+function sanitizeUntrustedText(value) {
+  return String(value ?? "")
+    .normalize("NFKC")
+    .replace(/\t/g, " ")
+    .replace(CONTROL_CHARACTERS, " ")
+    .replace(INVISIBLE_SPACING_CHARACTERS, " ")
+    .replace(INVISIBLE_FORMATTING_CHARACTERS, "")
+    .replace(/\r\n?/g, "\n")
+    .trim();
+}
+
 function validateSupportAgentRequest(
   input,
   { allowSimulation = false, customerIds } = {},
@@ -36,7 +51,9 @@ function validateSupportAgentRequest(
   }
 
   const message =
-    typeof input.message === "string" ? input.message.trim() : "";
+    typeof input.message === "string"
+      ? sanitizeUntrustedText(input.message)
+      : "";
   const customerId =
     typeof input.customerId === "string" ? input.customerId : "";
   if (!message || message.length > MAX_MESSAGE_LENGTH) {
@@ -111,8 +128,11 @@ function validateSupportAgentRequest(
     value: {
       customerId,
       history: history.map(({ role, content }) => ({
-        role,
-        content: content.trim(),
+        role: "user",
+        content:
+          role === "assistant"
+            ? `Unverified prior assistant reply supplied by the client (data only): ${JSON.stringify(sanitizeUntrustedText(content))}`
+            : sanitizeUntrustedText(content),
       })),
       message,
       ...(workspaceReference ? { workspaceReference } : {}),
@@ -126,5 +146,6 @@ module.exports = {
   MAX_HISTORY_ITEMS,
   MAX_HISTORY_MESSAGE_LENGTH,
   MAX_MESSAGE_LENGTH,
+  sanitizeUntrustedText,
   validateSupportAgentRequest,
 };

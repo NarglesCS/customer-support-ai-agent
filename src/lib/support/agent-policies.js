@@ -420,24 +420,6 @@ function isSensitiveRequest(message) {
   );
 }
 
-function isSimpleGreeting(message) {
-  return /^(?:(?:hi|hello|hey|howdy)(?:\s+there)?|good\s+(?:morning|afternoon|evening)|how are you(?: doing)?)\s*[!.?]*$/i.test(
-    String(message ?? "").trim(),
-  );
-}
-
-function isCapabilitiesQuestion(message) {
-  const normalized = String(message ?? "").trim();
-  return (
-    /\bwhat\s+(?:kind\s+of\s+)?(?:information(?:al)?|help|support|questions?|things)\b.{0,60}\b(?:available|offer|provide|handle|answer|can\s+you\s+help)\b/i.test(
-      normalized,
-    ) ||
-    /\bwhat\s+(?:can|could|do)\s+you\s+(?:do|help\s+with|answer)\b/i.test(
-      normalized,
-    )
-  );
-}
-
 function isWorkspaceCrmWriteRequest(message) {
   const normalized = String(message ?? "").trim();
   if (!/\b(?:project|projects|lead|leads|prospect|prospects)\b/i.test(normalized)) {
@@ -949,8 +931,6 @@ module.exports = {
   estimateTokens,
   formatLocalAnswer,
   formatWorkspaceProjectQuickAction,
-  isSimpleGreeting,
-  isCapabilitiesQuestion,
   getDemoCustomer,
   getRequestedActionPolicy,
   isProjectCreationGapDocument,
