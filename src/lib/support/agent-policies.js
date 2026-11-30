@@ -458,28 +458,6 @@ function isWorkspaceCrmWriteRequest(message) {
     );
 }
 
-function isWorkspaceCrmDataRequest(message) {
-  const normalized = String(message ?? "").trim();
-  if (
-    !/\b(?:project|projects|lead|leads|prospect|prospects)\b/i.test(normalized) ||
-    isWorkspaceCrmWriteRequest(normalized) ||
-    isCapabilitiesQuestion(normalized) ||
-    /\bhow\s+(?:do|can|should|would)\s+i\b|\bwhat\s+is\s+(?:a|an)\s+(?:project|lead|prospect)\b|\b(?:steps?|instructions?|guide|guidance|policy)\b/i.test(
-      normalized,
-    )
-  ) {
-    return false;
-  }
-  const asksForOwnRecords =
-    /\b(?:available|assigned|accessible)\s+(?:to|for)\s+(?:me|us)\b|\b(?:do|does)\s+(?:i|we)\s+have\b|\b(?:mine|ours)\b|\b(?:projects?|leads?|prospects?)\b.{0,50}\b(?:can|could)\s+(?:i|we)\s+(?:access|see|view)\b/i.test(
-      normalized,
-    );
-  if (asksForOwnRecords) return true;
-  return /\b(?:my|our|workspace|current|show|list|find|search|look up|summari[sz]e|summary|overview|status|stage|pipeline|progress|open|closed|active|new|qualified|due|overdue|upcoming|latest|recent|count|how many|which|who|assigned|happening|stalled|delayed|blocked|at risk|next action|timeline|project\s*#?\s*\d+|lead\s*#?\s*\d+)\b/i.test(
-    normalized,
-  );
-}
-
 function isProjectCreationQuestion(message) {
   return (
     /\b(project|projects)\b/i.test(message) &&
@@ -977,7 +955,6 @@ module.exports = {
   getRequestedActionPolicy,
   isProjectCreationGapDocument,
   isProjectCreationQuestion,
-  isWorkspaceCrmDataRequest,
   isWorkspaceCrmWriteRequest,
   isSensitiveRequest,
   listDemoCustomers,

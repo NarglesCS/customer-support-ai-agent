@@ -163,7 +163,6 @@ type SupportAgentPolicyTools = {
   isCapabilitiesQuestion?(message: string): boolean;
   isSimpleGreeting(message: string): boolean;
   isSensitiveRequest(message: string): boolean;
-  isWorkspaceCrmDataRequest?(message: string): boolean;
   isWorkspaceCrmWriteRequest?(message: string): boolean;
   verifyPolicyGrounding(
     query: string,

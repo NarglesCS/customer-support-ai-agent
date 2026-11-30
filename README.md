@@ -1,18 +1,17 @@
 # Customer Support AI Agent
 
 An authenticated Fairwind support-agent prototype built with Next.js. It
-combines local-first intent routing, optional Gemini planning and response
-composition, customer-policy retrieval, read-only workspace lookups, and
-streaming chat and browser voice.
+combines Gemini intent routing and ordered tool planning, customer-policy
+retrieval, read-only workspace lookups, and streaming chat and browser voice.
 
 ## Architecture
 
 ```mermaid
 flowchart LR
   browser["Browser UI<br/>Chat and voice"] --> api["Next.js API<br/>Auth, validation, SSE"]
-  api --> core["Agent core<br/>Local routing and orchestration"]
+  api --> core["Agent core<br/>Safety gates and orchestration"]
   core --> local["Deterministic local responses"]
-  core -. "when needed" .-> gemini["Gemini<br/>Intent, bounded planning, composition"]
+  core -. "natural-language requests" .-> gemini["Gemini<br/>Intent and ordered tool planning"]
   core --> tools["Server-side tool adapters"]
   tools --> crm["Supabase<br/>RLS-protected, read-only CRM RPCs"]
   tools --> rag["Published Markdown<br/>Offline or semantic retrieval"]
@@ -26,12 +25,17 @@ flowchart LR
 
 `src/app` contains the browser experience. `POST /api/support/agent` checks
 request origin and authentication, validates bounded JSON, and streams
-Server-Sent Events. `src/lib/support/agent-core.js` handles deterministic
-routes first; for other non-sensitive requests, Gemini can classify intent and
-choose from a bounded tool allowlist. The server executes the selected tools,
-applies authorization and response-safety checks, then uses Gemini or a local
-renderer to produce the answer. A model's route or tool choice never grants
-access.
+Server-Sent Events. `src/lib/support/agent-core.js` handles greetings, explicit
+UI actions, and safety boundaries locally. Gemini classifies other natural-
+language requests and plans an ordered sequence from the server-provided tool
+catalog. The server executes only allowlisted tools, applies authorization and
+response-safety checks, then uses Gemini or a local renderer to produce the
+answer. A model's route or tool choice never grants access.
+
+For workspace-record requests, Gemini selects an ordered plan before any CRM
+tool runs. The server executes that sequence and formats the result locally;
+it never sends CRM records back to Gemini for another planning or composition
+step.
 
 The main implementation areas are:
 
@@ -88,9 +92,10 @@ probability or a claim-by-claim verification of generated text.
   records and CRM-derived answers are excluded from Gemini prompts and
   model-visible conversation history.
 - **Local-first means less model use, not less authorization.** Greetings,
-  known CRM requests, project quick actions, and sensitive handoffs can use
-  deterministic local paths. Gemini helps with ambiguous intent and support
-  guidance, but server checks remain authoritative.
+  explicit project quick actions, CRM write refusals, and sensitive handoffs
+  use deterministic local paths. Gemini selects tools for natural-language
+  requests. If intent routing is unavailable, CRM record mentions clarify
+  rather than triggering a keyword-based lookup.
 - **RAG does not contain chat history or CRM records.** Recent non-CRM chat
   history may help Gemini plan and compose a response; it is separate from the
   indexed support documents.
@@ -131,8 +136,9 @@ server-side; never add a `NEXT_PUBLIC_` prefix.
 npm run dev
 ```
 
-Open [http://localhost:3000](http://localhost:3000). Without Gemini, the local
-router and offline policy retrieval remain available.
+Open [http://localhost:3000](http://localhost:3000). Without Gemini, local
+responses and offline policy retrieval remain available; natural-language CRM
+record requests ask for clarification instead of using keyword-based routing.
 
 To inspect the approved Markdown files and chunk counts without making API
 requests:

@@ -66,7 +66,10 @@ const AGENT_PLAN_TOOLS = new Set([
 ]);
 
 const INTENT_ROUTE_TOOL_ALLOWLIST = {
-  workspace_data: new Set(),
+  workspace_data: new Set([
+    "search_workspace_projects",
+    "search_workspace_leads",
+  ]),
   workspace_write: new Set(),
   account_data: new Set([
     "search_support_docs",
@@ -86,6 +89,12 @@ const INTENT_ROUTE_TOOL_ALLOWLIST = {
 
 function isAccountDataRequest(message) {
   return /\b(my|our|this account|current account|my workspace|our workspace|this workspace|current workspace)\b/i.test(
+    message,
+  );
+}
+
+function asksForSupportGuidance(message) {
+  return /\b(?:how\s+(?:do|can|should|would)\s+i|policy|guidance|steps?|instructions?|support|help|guide)\b/i.test(
     message,
   );
 }
@@ -134,7 +143,6 @@ function createFallbackPlan(
     classifyRequestedAction,
     getRequestedActionPolicy,
     isCapabilitiesQuestion,
-    isWorkspaceCrmDataRequest,
     isWorkspaceCrmWriteRequest,
   } = policyTools;
   if (isWorkspaceCrmWriteRequest(message)) {
@@ -184,9 +192,18 @@ function createFallbackPlan(
   if (policyTools.isSensitiveRequest(message)) {
     return { tools: [], responseMode: "answer", searchQuery: message };
   }
-  const workspaceDataIntent = workspaceIntent
-    ? workspaceIntent.kind === "workspace_data"
-    : Boolean(workspaceReference) || isWorkspaceCrmDataRequest(message);
+  if (
+    !workspaceIntent &&
+    !workspaceReference &&
+    !asksForSupportGuidance(message) &&
+    /\b(?:projects?|leads?|prospects?)\b/i.test(message)
+  ) {
+    return { tools: [], responseMode: "clarify", searchQuery: message };
+  }
+  if (workspaceIntent?.kind === "workspace_data" && !workspaceReference) {
+    return { tools: [], responseMode: "clarify", searchQuery: message };
+  }
+  const workspaceDataIntent = Boolean(workspaceReference);
   if (workspaceDataIntent) {
     const tools = [];
     const recordType = workspaceIntent?.recordType ?? workspaceReference?.recordType;
@@ -271,15 +288,13 @@ function normalizeAgentPlan(
 
   const requestedAction = policyTools.classifyRequestedAction(message);
   const actionPolicy = policyTools.getRequestedActionPolicy(requestedAction);
-  const crmDataRequest = workspaceIntent
-    ? workspaceIntent.kind === "workspace_data"
-    : policyTools.isWorkspaceCrmDataRequest?.(message) ?? false;
+  const crmDataRequest = workspaceIntent?.kind === "workspace_data";
   const crmWriteRequest =
     (policyTools.isWorkspaceCrmWriteRequest?.(message) ?? false) ||
     workspaceIntent?.kind === "workspace_write";
-  const accountRequest =
-    isAccountDataLookupRequest(message) ||
-    workspaceIntent?.route === "account_data";
+  const accountRequest = workspaceIntent
+    ? workspaceIntent.route === "account_data"
+    : isAccountDataLookupRequest(message);
   const modelRoutedAccountAction =
     workspaceIntent?.route === "account_action";
   const asksGeneralGuidance =
@@ -308,28 +323,30 @@ function normalizeAgentPlan(
     tools = [];
     responseMode = "answer";
   } else if (crmDataRequest) {
-    tools = [];
-    if (/\bprojects?\b/i.test(message)) {
-      tools.push("search_workspace_projects");
-    }
-    if (/\b(?:leads?|prospects?)\b/i.test(message)) {
-      tools.push("search_workspace_leads");
-    }
-    responseMode = "answer";
+    const recordType = workspaceIntent.recordType;
+    tools = tools.filter((tool) => {
+      if (tool === "search_workspace_projects") {
+        return recordType === "projects" || recordType === "both";
+      }
+      if (tool === "search_workspace_leads") {
+        return recordType === "leads" || recordType === "both";
+      }
+      return false;
+    });
+    responseMode = tools.length > 0 ? "answer" : "clarify";
   } else if (accountRequest) {
-    if (
-      /\b(plan|subscription|tier|billing|seat|add[- ]on|payment)\b/i.test(message) &&
-      !tools.includes("read_workspace_subscription")
-    ) {
-      tools.push("read_workspace_subscription");
-    }
-    if (
-      /\b(contract|renewal|renew)\b/i.test(message) &&
-      !tools.includes("check_contract_status")
-    ) {
-      tools.push("check_contract_status");
-    }
-    if (tools.length > 0) responseMode = "answer";
+    const subscriptionTopic =
+      /\b(plan|subscription|tier|billing|seat|add[- ]on|payment)\b/i.test(
+        message,
+      );
+    const contractTopic = /\b(contract|renewal|renew)\b/i.test(message);
+    tools = tools.filter(
+      (tool) =>
+        tool === "search_support_docs" ||
+        (tool === "read_workspace_subscription" && subscriptionTopic) ||
+        (tool === "check_contract_status" && contractTopic),
+    );
+    responseMode = tools.length > 0 ? "answer" : "clarify";
   }
   if (!crmDataRequest) {
     tools = tools.filter(
@@ -469,6 +486,15 @@ function createResponseDecision({
         "Explain that this version can read and summarize project and lead records but cannot change CRM data. Confirm that no record was changed.",
     };
   }
+  if (responseMode === "clarify") {
+    return {
+      kind: "clarification",
+      needsHumanReview: false,
+      allowDynamicResponse: true,
+      guidance:
+        "Ask one concise, warm question that helps identify what the customer needs.",
+    };
+  }
   if (workspaceDataRequested) {
     return {
       kind: "workspace_data_summary",
@@ -520,15 +546,6 @@ function createResponseDecision({
       allowDynamicResponse: true,
       guidance:
         "Warmly explain the available support capabilities without implying account details were checked.",
-    };
-  }
-  if (responseMode === "clarify") {
-    return {
-      kind: "clarification",
-      needsHumanReview: false,
-      allowDynamicResponse: true,
-      guidance:
-        "Ask one concise, warm question that helps identify what the customer needs.",
     };
   }
   if (action) {
@@ -591,10 +608,8 @@ async function runSupportAgent(input, dependencies) {
     getRequestedActionPolicy,
     isProjectCreationGapDocument,
     isProjectCreationQuestion,
-    isCapabilitiesQuestion,
     isSimpleGreeting,
     isSensitiveRequest,
-    isWorkspaceCrmDataRequest,
     isWorkspaceCrmWriteRequest,
     verifyPolicyGrounding,
   } = policyTools;
@@ -708,9 +723,6 @@ async function runSupportAgent(input, dependencies) {
   const explicitWorkspaceWrite =
     isWorkspaceCrmWriteRequest?.(message) ?? false;
   const sensitiveMessage = isSensitiveRequest(message);
-  const explicitWorkspaceDataRequest =
-    isWorkspaceCrmDataRequest?.(message) ?? false;
-  const localCapabilityRequest = isCapabilitiesQuestion?.(message) ?? false;
   const localAccountDataRequest = isAccountDataLookupRequest(message);
   const requestedAction = classifyRequestedAction(message);
   const requestedActionPolicy = getRequestedActionPolicy(requestedAction);
@@ -725,7 +737,6 @@ async function runSupportAgent(input, dependencies) {
   const workspaceReferenceFollowup =
     !sensitiveMessage &&
     !explicitWorkspaceWrite &&
-    (!explicitWorkspaceDataRequest || workspaceReferenceCue) &&
     !workspaceAction &&
     !localAccountDataRequest &&
     !requestedAction &&
@@ -734,14 +745,11 @@ async function runSupportAgent(input, dependencies) {
     !explicitWorkspaceRecordNumber &&
     workspaceReferenceCue;
   const localWorkspaceDataRequest =
-    explicitWorkspaceDataRequest ||
     Boolean(workspaceReferenceFollowup) ||
     Boolean(workspaceAction);
   const localOnlyIntent =
     explicitWorkspaceWrite ||
     localWorkspaceDataRequest ||
-    localCapabilityRequest ||
-    localAccountDataRequest ||
     Boolean(requestedAction) ||
     sensitiveMessage;
   if (
@@ -803,6 +811,11 @@ async function runSupportAgent(input, dependencies) {
     }
   }
 
+  const unresolvedWorkspaceMention =
+    !workspaceIntent &&
+    !localWorkspaceDataRequest &&
+    !asksForSupportGuidance(message) &&
+    /\b(?:projects?|leads?|prospects?)\b/i.test(message);
   const fallbackPlan = createFallbackPlan(
     message,
     policyTools,
@@ -1241,7 +1254,7 @@ async function runSupportAgent(input, dependencies) {
     return { aborted: false };
   };
 
-  if (localOnlyIntent || workspaceInteractionRequested) {
+  if (localOnlyIntent || unresolvedWorkspaceMention) {
     agentPlan = fallbackPlan;
     const result = await executePlanTools(
       fallbackPlan.tools,
@@ -1309,6 +1322,15 @@ async function runSupportAgent(input, dependencies) {
           plannerUsage.completionTokens += proposedPlan.usage.completionTokens;
         } else {
           plannerUsageComplete = false;
+        }
+
+        if (workspaceDataRequested || jevAccountDataRequest) {
+          const result = await executePlanTools(
+            normalizedPlan.tools,
+            normalizedPlan.searchQuery,
+          );
+          if (result.aborted) return { aborted: true };
+          break;
         }
 
         const nextTool = normalizedPlan.tools.find(
@@ -1448,11 +1470,14 @@ async function runSupportAgent(input, dependencies) {
   });
   const escalationRequired = responseDecision.needsHumanReview;
 
+  const plannerModelLabel = plannerSucceeded
+    ? `${plannerModel ?? model} tool plan + `
+    : "";
   const traceModel = workspaceIntent
     ? `${workspaceIntent.model} intent + ${
         workspaceInteractionRequested
           ? workspaceDataRequested
-            ? localWorkspaceModelLabel
+            ? `${plannerModelLabel}${localWorkspaceModelLabel}`
             : "Local support response"
           : plannerModel ?? model
       }`
@@ -1708,7 +1733,11 @@ async function runSupportAgent(input, dependencies) {
         });
   const estimatedCostUsd = modelCostUsd;
   const metricsModel = workspaceIntent
-    ? `${workspaceIntent.model} intent + ${actualModel}`
+    ? `${workspaceIntent.model} intent + ${
+        workspaceInteractionRequested
+          ? `${plannerModelLabel}${actualModel}`
+          : actualModel
+      }`
     : actualModel;
   const metrics = {
     estimatedCostUsd:

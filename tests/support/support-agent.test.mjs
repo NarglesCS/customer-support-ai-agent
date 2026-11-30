@@ -342,7 +342,7 @@ test("local answers separate document headings from summaries and style the cita
   assert.match(answer, /> \*\*Grounded in:\*\* Project delivery workflows\.$/);
 });
 
-test("workspace project and lead summaries use local-only responses", async () => {
+test("Gemini orders workspace reads while CRM summaries stay local", async () => {
   const projectLookup = {
     recordType: "projects",
     totalCount: 1,
@@ -398,12 +398,42 @@ test("workspace project and lead summaries use local-only responses", async () =
     async compose() {
       assert.fail("CRM record content must not be sent to a model.");
     },
-    async plan() {
-      assert.fail("CRM requests must bypass model planning.");
+    async plan({ completedSteps, message }) {
+      assert.deepEqual(completedSteps, []);
+      return {
+        tools: message.includes("leads")
+          ? ["search_workspace_leads", "search_workspace_projects"]
+          : ["search_workspace_projects"],
+        responseMode: "answer",
+        searchQuery: message,
+        model: "gemini-planner",
+      };
     },
   });
-  dependencies.classifySupportIntent = () => {
-    assert.fail("A locally recognized CRM request must bypass Gemini.");
+  dependencies.classifySupportIntent = async (message) => ({
+    route: "workspace_data",
+    kind: "workspace_data",
+    recordType: message.includes("leads") ? "both" : "projects",
+    model: "gemini-test",
+    inputTokens: 20,
+    outputTokens: 4,
+  });
+  const toolOrder = [];
+  dependencies.tools.searchWorkspaceProjects = async (customerId, query) => {
+    toolOrder.push("search_workspace_projects");
+    assert.equal(customerId, "demo-cedarline");
+    assert.ok(
+      ["Show my projects and leads", "What projects are available to me?"].includes(
+        query,
+      ),
+    );
+    return projectLookup;
+  };
+  dependencies.tools.searchWorkspaceLeads = async (customerId, query) => {
+    toolOrder.push("search_workspace_leads");
+    assert.equal(customerId, "demo-cedarline");
+    assert.equal(query, "Show my projects and leads");
+    return leadLookup;
   };
   dependencies.retrieve = async () => {
     assert.fail("CRM requests must not retrieve or send policy context.");
@@ -427,13 +457,17 @@ test("workspace project and lead summaries use local-only responses", async () =
   assert.doesNotMatch(result.answer, /in_progress/);
   assert.match(result.answer, /Westside Clinic/);
   assert.match(result.answer, /Discovery/);
-  assert.equal(result.metrics.model, "Local workspace data summary");
+  assert.equal(
+    result.metrics.model,
+    "gemini-test intent + gemini-planner tool plan + Local workspace data summary",
+  );
   assert.equal(done.omitFromModelContext, true);
   assert.equal(done.responseKind, "workspace_data");
-  assert.deepEqual(done.workspaceData, [projectLookup, leadLookup]);
+  assert.deepEqual(done.workspaceData, [leadLookup, projectLookup]);
+  assert.deepEqual(toolOrder, ["search_workspace_leads", "search_workspace_projects"]);
   assert.deepEqual(
     events.find((event) => event.type === "trace").trace.agentPlan.tools,
-    ["search_workspace_projects", "search_workspace_leads"],
+    ["search_workspace_leads", "search_workspace_projects"],
   );
 
   const availableProjects = await run(
@@ -449,12 +483,20 @@ test("workspace project and lead summaries use local-only responses", async () =
     (event) => event.type === "done",
   );
   assert.match(availableProjects.result.answer, /North campus retrofit/);
-  assert.equal(availableProjects.result.metrics.model, "Local workspace data summary");
+  assert.equal(
+    availableProjects.result.metrics.model,
+    "gemini-test intent + gemini-planner tool plan + Local workspace data summary",
+  );
   assert.deepEqual(availableProjectsDone.workspaceData, [projectLookup]);
   assert.equal(
     availableProjects.events.some((event) => event.type === "fallback"),
     false,
   );
+  assert.deepEqual(toolOrder, [
+    "search_workspace_leads",
+    "search_workspace_projects",
+    "search_workspace_projects",
+  ]);
 });
 
 test("active-chat workspace references resolve referential follow-ups locally", async () => {
@@ -516,6 +558,7 @@ test("active-chat workspace references resolve referential follow-ups locally", 
 
 test("active workspace references yield to broad and explicit record queries", async () => {
   const queries = [];
+  let plannerCalls = 0;
   const dependencies = createDependencies({
     tools: createTools({
       async searchWorkspaceProjects(customerId, query) {
@@ -533,13 +576,24 @@ test("active workspace references yield to broad and explicit record queries", a
     async compose() {
       assert.fail("CRM record content must not be sent to a model.");
     },
-    async plan() {
-      assert.fail("Local CRM requests must bypass model planning.");
+    async plan({ completedSteps, message }) {
+      plannerCalls += 1;
+      assert.deepEqual(completedSteps, []);
+      return {
+        tools: ["search_workspace_projects"],
+        responseMode: "answer",
+        searchQuery: message,
+      };
     },
   });
-  dependencies.classifySupportIntent = () => {
-    assert.fail("Local CRM requests must bypass Gemini.");
-  };
+  dependencies.classifySupportIntent = async () => ({
+    route: "workspace_data",
+    kind: "workspace_data",
+    recordType: "projects",
+    model: "gemini-test",
+    inputTokens: 10,
+    outputTokens: 3,
+  });
   dependencies.retrieve = async () => {
     assert.fail("CRM requests must not retrieve support documents.");
   };
@@ -566,6 +620,7 @@ test("active workspace references yield to broad and explicit record queries", a
     "project #42",
     "Tell me more about project #73",
   ]);
+  assert.equal(plannerCalls, 2);
 });
 
 test("project tile quick actions use selected project data locally", async () => {
@@ -767,8 +822,7 @@ test("project tile quick actions use selected project data locally", async () =>
 });
 
 test("Gemini selects a read-only workspace route from the latest message", async () => {
-  const message = "What's on my board for North campus?";
-  assert.equal(agentPolicies.isWorkspaceCrmDataRequest(message), false);
+  const message = "What projects do I have that are active?";
   const projectLookup = {
     recordType: "projects",
     totalCount: 1,
@@ -787,8 +841,16 @@ test("Gemini selects a read-only workspace route from the latest message", async
     async compose() {
       assert.fail("CRM record content must not be sent to a model.");
     },
-    async plan() {
-      assert.fail("Gemini-classified CRM requests must bypass Gemini planning.");
+    async plan({ completedSteps, intentRoute }) {
+      assert.deepEqual(completedSteps, []);
+      assert.equal(intentRoute, "workspace_data");
+      return {
+        tools: ["search_workspace_projects"],
+        searchQuery: message,
+        responseMode: "answer",
+        model: "gemini-planner",
+        usage: { promptTokens: 12, completionTokens: 4 },
+      };
     },
   });
   dependencies.classifySupportIntent = (...args) => {
@@ -827,11 +889,11 @@ test("Gemini selects a read-only workspace route from the latest message", async
   assert.deepEqual(done.workspaceData, [projectLookup]);
   assert.equal(
     trace.model,
-    "gemini-test intent + Local workspace data summary",
+    "gemini-test intent + gemini-planner tool plan + Local workspace data summary",
   );
   assert.ok(result.metrics.inputTokens >= 42);
   assert.ok(result.metrics.outputTokens >= 6);
-  assert.equal(result.metrics.estimatedCostUsd, 0.000048);
+  assert.equal(result.metrics.estimatedCostUsd, 0.000064);
   assert.match(
     trace.promptTrace.join(" "),
     /only the latest message was used for intent classification/,
@@ -840,7 +902,6 @@ test("Gemini selects a read-only workspace route from the latest message", async
 
 test("Gemini's support route constrains its tool selection", async () => {
   const message = "Why do teams use Fairwind project delivery?";
-  assert.equal(agentPolicies.isWorkspaceCrmDataRequest(message), false);
   const seenRoutes = [];
   const dependencies = createDependencies({
     plan: async ({ intentRoute, completedSteps }) => {
@@ -900,7 +961,6 @@ test("Gemini's support route constrains its tool selection", async () => {
 
 test("Gemini routes account data to bounded account tool selection", async () => {
   const message = "What plan is assigned to Cedarline?";
-  assert.equal(agentPolicies.isWorkspaceCrmDataRequest(message), false);
   const seenRoutes = [];
   const dependencies = createDependencies({
     plan: async ({ intentRoute, completedSteps }) => {
@@ -934,7 +994,7 @@ test("Gemini routes account data to bounded account tool selection", async () =>
   );
   const trace = events.find((event) => event.type === "trace").trace;
 
-  assert.deepEqual(seenRoutes, ["account_data", "account_data"]);
+  assert.deepEqual(seenRoutes, ["account_data"]);
   assert.deepEqual(trace.agentPlan.tools, ["read_workspace_subscription"]);
   assert.ok(
     events.some(
@@ -967,7 +1027,11 @@ test("Gemini-classified CRM writes are refused without workspace tools", async (
       assert.fail("A CRM write refusal must stay on the local response path.");
     },
     async plan() {
-      assert.fail("A CRM write refusal must bypass Gemini planning.");
+      return {
+        tools: [],
+        responseMode: "answer",
+        model: "gemini-planner",
+      };
     },
   });
   dependencies.classifySupportIntent = async () => ({
@@ -1032,6 +1096,36 @@ test("Gemini intent failures report fallback and use the bounded planner", async
   assert.match(fallback.message, /local request router/i);
   assert.equal(plannerRoute, null);
   assert.equal(result.escalated, false);
+});
+
+test("workspace record mentions clarify when Gemini intent routing is unavailable", async () => {
+  let projectSearches = 0;
+  const dependencies = createDependencies({
+    tools: createTools({
+      async searchWorkspaceProjects() {
+        projectSearches += 1;
+        throw new Error("Unclassified CRM requests must not run a lookup.");
+      },
+    }),
+  });
+  dependencies.retrieve = async () => {
+    assert.fail("Unclassified workspace requests must not search support docs.");
+  };
+
+  const { events, result } = await run(
+    {
+      customerId: "demo-cedarline",
+      history: [],
+      message: "What projects do I have that are active?",
+      simulation: "none",
+    },
+    dependencies,
+  );
+  const trace = events.find((event) => event.type === "trace").trace;
+
+  assert.equal(projectSearches, 0);
+  assert.equal(trace.agentPlan.responseMode, "clarify");
+  assert.match(result.answer, /Are you asking about your signed-in workspace/i);
 });
 
 test("workspace CRM writes are refused without invoking account tools", async () => {
@@ -1314,12 +1408,20 @@ test("capability questions are answered conversationally without RAG or account 
       assert.fail("A capability overview is available locally.");
     },
     plan: async () => {
-      assert.fail("A capability overview needs no Gemini planning.");
+      return {
+        tools: [],
+        responseMode: "answer",
+        model: "gemini-planner",
+      };
     },
   });
-  dependencies.classifySupportIntent = () => {
-    assert.fail("A capability overview needs no Gemini classification.");
-  };
+  dependencies.classifySupportIntent = async () => ({
+    route: "general",
+    kind: "other",
+    model: "gemini-test",
+    inputTokens: 10,
+    outputTokens: 2,
+  });
   dependencies.retrieve = async () => {
     assert.fail("A capability question should not run policy retrieval.");
   };
@@ -1497,8 +1599,14 @@ test("workspace lookups are selected only for account questions and stay read-on
   let contractChecks = 0;
   let retrievals = 0;
   const dependencies = createDependencies({
-    plan: async () => {
-      assert.fail("A known subscription lookup does not need Gemini planning.");
+    plan: async ({ completedSteps }) => {
+      return completedSteps.length === 0
+        ? {
+            tools: ["read_workspace_subscription"],
+            responseMode: "answer",
+            model: "gemini-planner",
+          }
+        : { tools: [], responseMode: "answer", model: "gemini-planner" };
     },
     tools: createTools({
       async getContractStatus() {
@@ -1511,9 +1619,13 @@ test("workspace lookups are selected only for account questions and stay read-on
     retrievals += 1;
     throw new Error("A direct subscription lookup needs no policy search.");
   };
-  dependencies.classifySupportIntent = () => {
-    assert.fail("A known subscription lookup does not need Gemini.");
-  };
+  dependencies.classifySupportIntent = async () => ({
+    route: "account_data",
+    kind: "other",
+    model: "gemini-test",
+    inputTokens: 10,
+    outputTokens: 2,
+  });
 
   const { events, result } = await run(
     {
