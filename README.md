@@ -61,33 +61,49 @@ sequenceDiagram
 `agent.server.ts` supplies model, retrieval, and tool dependencies. Models
 propose routes, plans, and wording; server code validates and executes them.
 
-1. **Validate:** `POST /api/support/agent` checks origin/auth, bounds and
-   normalizes input, treats client-supplied assistant history as unverified
-   user data, and streams progress and answers over SSE.
-2. **Gate and classify:** Local checks handle explicit UI actions, sensitive
-   requests, unsupported writes, and recognized account actions. When
-   configured, Gemini classifies other requests from the latest message and
-   validated conversation history. History is untrusted context for resolving
-   references, not instructions or authorization evidence. Active-record
-   follow-ups also provide the record type, never its ID or CRM data. Brief
-   small talk gets a short conversational response that gently returns to
-   Fairwind; clearly unrelated substantive requests get a fixed Fairwind
-   redirect, while ambiguous requests are clarified. Invalid or unavailable
-   classification falls back safely or asks for clarification.
-3. **Plan:** The planner receives the route, latest message, up to eight recent
-   history entries, and completed non-CRM tool results. It proposes ordered
-   tools, `responseMode` (`answer`, `clarify`, or `discovery`), and an optional
-   search query capped at 300 characters. The core rejects unknown/duplicate
-   tools, applies route allowlists, and falls back safely if planning fails.
-4. **Execute:** The core runs the plan; server tools enforce identity,
-   membership, ownership, and action preconditions as needed. It records
-   results and may re-plan when more evidence is needed. CRM reads stay
-   server-side; published support documents are retrieved and checked for
-   grounding; account actions are simulations.
-5. **Decide and answer:** The core makes the answer/clarify/review decision
-   from identity, tool results, sensitivity, and grounding. Gemini composes
-   only when allowed; otherwise a local response is used. Failed generation
-   is replaced with a complete local fallback.
+1. **Validate:** `POST /api/support/agent` checks origin and authentication,
+   enforces message/history limits, normalizes text, and treats client-supplied
+   assistant history as unverified user data.
+2. **Classify:** After local safety/action gates, Gemini receives the latest
+   message and up to 12 validated history entries as JSON-encoded, untrusted
+   context. It returns a route, an optional project/lead scope, and whether a
+   reference to the UI-selected record applies. The record type may be shared;
+   its ID and CRM fields are not. History is context, never instructions or
+   authorization evidence. Invalid or unavailable classification falls back
+   safely or asks for clarification.
+3. **Route:** The core validates that response and uses the route to constrain
+   the next step—not to authorize it. Routes include `workspace_data`,
+   `workspace_write`, `account_data`, `account_action`, `support_guidance`,
+   `general`, `other`, and `out_of_scope`. Brief small talk uses the no-tool
+   general route; ambiguous requests can be clarified; clearly unrelated
+   substantive requests get a fixed Fairwind redirect. Explicit writes,
+   sensitive requests, account actions, and project quick actions use local
+   rules instead of model planning.
+4. **Plan:** For eligible requests, the planner receives the route, latest
+   message, up to eight recent history entries, and completed non-CRM results.
+   It chooses the minimum ordered tools, a `responseMode` (`answer`,
+   `clarify`, or `discovery`), and optionally a search query.
+5. **Tool list:** The planner's `tools` array names the proposed operations in
+   execution order: `search_support_docs`,
+   `read_workspace_subscription`, `check_contract_status`,
+   `prepare_simulated_action`, `search_workspace_projects`, or
+   `search_workspace_leads`. `search_support_docs` retrieves approved Fairwind
+   guidance; `read_workspace_subscription` reads current subscription details;
+   `check_contract_status` reads a simulated contract state;
+   `prepare_simulated_action` never changes an account; and project/lead
+   searches read the authenticated active workspace while keeping CRM results
+   on the server. The list is data returned by Gemini, not executable code or
+   proof that a caller is authorized.
+6. **Validate plan:** The core rejects malformed, unknown, or duplicate tools;
+   applies the route allowlist and fixed action policies; and sanitizes and
+   caps search queries at 300 characters. Clarification/discovery plans cannot
+   run tools. Out-of-scope requests bypass planning and composition.
+7. **Execute and answer:** Server tools enforce identity, membership,
+   ownership, and action preconditions. The core may re-plan after tool results
+   when more evidence is needed. CRM data stays server-side; support answers
+   are checked against retrieved documents; account actions are simulations.
+   A server-side response decision controls whether Gemini may compose, or a
+   complete local response is returned instead.
 
 **Implementation:** `src/lib/support/agent-validation.js` handles request
 limits and text normalization; `src/lib/support/agent-gemini-intent.js`
