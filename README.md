@@ -8,13 +8,36 @@ are simulations.
 
 ## Architecture
 
-| Step | Component | What happens |
-| --- | --- | --- |
-| 1. Request | Browser → `POST /api/support/agent` | Chat or voice transcript enters the API. It checks origin and authentication, bounds and normalizes input, then streams Server-Sent Events. |
-| 2. Route | Agent core | Explicit UI actions and safety-sensitive paths stay local. When configured, Gemini classifies other natural-language requests; if unavailable, the agent falls back safely and clarifies rather than guessing. |
-| 3. Plan | Gemini planner | Proposes an ordered plan from the server-provided tool catalog. A model choice does not grant permission. |
-| 4. Execute | Server-side adapters | Enforce tool allowlists and authorization. They retrieve approved customer docs, perform read-only CRM lookups, or run simulated account checks/actions. Workspace writes are refused. |
-| 5. Respond | Response decision and composer | The decision selects an answer, clarification, or escalation. Gemini or a local renderer produces the response, which streams back to the browser. |
+```mermaid
+flowchart LR
+  UI["Browser"] --> API["API"]
+  API --> Agent["Agent"]
+  Agent -->|"Local"| Local["Local path"]
+  Agent -->|"Natural language"| Gemini["Gemini"]
+  Gemini --> Tools["Tools"]
+  Tools --> Data["CRM / docs / demo"]
+  Local --> Response["Decision + answer"]
+  Gemini --> Response
+  Data --> Response
+  Response --> API
+```
+
+### Request walkthrough
+
+1. **Request:** The browser sends a chat message or voice transcript to
+   `POST /api/support/agent`. The API checks origin and authentication, bounds
+   and normalizes input, then streams Server-Sent Events.
+2. **Route:** The agent handles explicit UI actions and safety-sensitive paths
+   locally. Other natural-language requests go to Gemini when configured; if
+   Gemini is unavailable, the agent clarifies rather than guessing.
+3. **Plan:** Gemini classifies intent and scope, then proposes an ordered plan
+   from the server-provided tool catalog. Its proposal does not grant access.
+4. **Execute:** Server-side tools enforce allowlists and authorization. They
+   search approved customer docs, perform read-only CRM lookups, or run
+   simulated account checks/actions. Workspace writes are refused.
+5. **Respond:** A server-generated decision controls whether to answer,
+   clarify, or escalate. Gemini or a local renderer produces the response,
+   which streams back to the browser.
 
 For workspace-record requests, Gemini classifies the requested scope before
 broad CRM searches. For active-chat follow-ups, it receives only the selected
