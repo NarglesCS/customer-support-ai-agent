@@ -9,25 +9,20 @@ import {
   useEffect,
   useRef,
   useState,
-  useSyncExternalStore,
 } from "react";
 import { useRouter } from "next/navigation";
 
 import { createSupabaseBrowserClient } from "@/lib/supabase/client";
 
+import { EMPTY_METRICS, INITIAL_MESSAGE, PROJECT_QUICK_ACTIONS } from "./constants";
+import { useSupportAgentVoice } from "./hooks/use-support-agent-voice";
 import type {
   AgentEvent,
   AgentMetrics,
   AgentTrace,
-  BrowserRecognition,
-  BrowserWindow,
   ChatMessage,
-  ChatTurn,
   CustomerProfile,
   ProjectQuickAction,
-  ProjectQuickActionConfig,
-  RecognitionErrorEvent,
-  RecognitionEvent,
   Role,
   ToolStep,
   ToolStatus,
@@ -36,88 +31,22 @@ import type {
   WorkspaceProjectRecord,
   WorkspaceRecordReference,
 } from "./support-agent-console.types";
+import {
+  errorMessage,
+  fetchConversationHistory,
+  makeId,
+  restoreConversationMessages,
+} from "./utils/conversation";
+import {
+  formatConfidence,
+  formatCost,
+  formatWorkspaceDate,
+  formatWorkspaceIntro,
+  humanizeWorkspaceValue,
+} from "./utils/formatters";
+import { getSingleWorkspaceReference } from "./utils/workspace";
 import { MetricCard, TraceSection } from "./observability-components";
 import styles from "./support-agent.module.css";
-
-const PROJECT_QUICK_ACTIONS: ProjectQuickActionConfig[] = [
-  {
-    action: "summarize",
-    label: "Summarize",
-    prompt: "Summarize this project",
-  },
-  {
-    action: "attention",
-    label: "What needs attention?",
-    prompt: "What needs attention on this project?",
-  },
-  {
-    action: "next_step",
-    label: "Recommend next step",
-    prompt: "Recommend the next step for this project",
-  },
-  {
-    action: "draft_update",
-    label: "Draft customer update",
-    prompt: "Draft a customer update for this project",
-  },
-];
-
-function humanizeWorkspaceValue(value: string | null | undefined) {
-  const normalized = value?.replace(/[_-]+/g, " ").trim();
-  return normalized
-    ? normalized.charAt(0).toUpperCase() + normalized.slice(1)
-    : null;
-}
-
-function formatWorkspaceDate(value: string | null | undefined) {
-  if (!value) return null;
-  const date = new Date(
-    /^\d{4}-\d{2}-\d{2}$/.test(value) ? `${value}T00:00:00Z` : value,
-  );
-  if (!Number.isFinite(date.getTime())) return value;
-  return new Intl.DateTimeFormat(undefined, {
-    dateStyle: "medium",
-    timeZone: "UTC",
-  }).format(date);
-}
-
-function formatWorkspaceIntro(results: WorkspaceDataResult[]) {
-  const summaries = results.map((result) => {
-    const label = result.recordType === "projects" ? "project" : "lead";
-    if (result.records.length === 0) return `no matching ${label}s`;
-    const count =
-      result.truncated || result.totalCount > result.records.length
-        ? `${result.records.length} of ${result.totalCount}`
-        : String(result.totalCount);
-    return `${count} ${label}${result.totalCount === 1 ? "" : "s"}`;
-  });
-  const projectActions = results.some(
-    (result) => result.recordType === "projects" && result.records.length > 0,
-  )
-    ? "Use a project card to summarize, check attention items, get a next-step recommendation, or draft a customer update."
-    : "Open a result to explore its details.";
-  return `I found ${summaries.join(" and ")} in your workspace. ${projectActions}`;
-}
-
-function getSingleWorkspaceReference(
-  results: WorkspaceDataResult[] | undefined,
-): WorkspaceRecordReference | null {
-  if (!results) return null;
-  const totalCount = results.reduce((total, result) => total + result.totalCount, 0);
-  const records = results.flatMap((result) =>
-    result.records.flatMap((record) => {
-      const recordNumber =
-        "projectNumber" in record ? record.projectNumber : record.leadNumber;
-      return recordNumber !== null &&
-        Number.isSafeInteger(recordNumber) &&
-        recordNumber > 0
-        ? [{ recordType: result.recordType, recordNumber }]
-        : [];
-    }),
-  );
-  if (totalCount !== 1 || records.length !== 1) return null;
-  return records[0];
-}
 
 function WorkspaceResultCard({
   record,
@@ -351,120 +280,6 @@ function WorkspaceResultsView({
   );
 }
 
-const INITIAL_MESSAGE: ChatMessage = {
-  id: "welcome",
-  role: "assistant",
-  content:
-    "I can check your signed-in Fairwind workspace subscription, projects, and leads, and find relevant support guidance. Project tiles can summarize records, surface attention items, recommend next steps, and draft customer updates for review. CRM records remain read-only; contract checks and account actions are simulated.",
-  status: "complete",
-};
-
-const EMPTY_METRICS: AgentMetrics = {
-  estimatedCostUsd: 0,
-  embeddingTokens: 0,
-  inputTokens: 0,
-  latencyMs: 0,
-  model: "Local grounded demo",
-  outputTokens: 0,
-};
-
-function makeId() {
-  return globalThis.crypto?.randomUUID?.() ?? `message-${Date.now()}-${Math.random()}`;
-}
-
-function formatCost(value: number | null) {
-  if (value === null) return "Not configured";
-  return `$${value.toFixed(6)}`;
-}
-
-function formatConfidence(value: number) {
-  return `${Math.round(Math.max(0, Math.min(1, value)) * 100)}%`;
-}
-
-function errorMessage(event: unknown) {
-  if (
-    event instanceof TypeError &&
-    /failed to fetch/i.test(event.message)
-  ) {
-    return "Couldn't reach the support service. Check your connection and try again.";
-  }
-  if (event instanceof Error && event.message) return event.message;
-  return "The support agent could not complete this request.";
-}
-
-function isChatTurn(value: unknown): value is ChatTurn {
-  return (
-    value !== null &&
-    typeof value === "object" &&
-    "role" in value &&
-    (value.role === "user" || value.role === "assistant") &&
-    "content" in value &&
-    typeof value.content === "string"
-  );
-}
-
-async function fetchConversationHistory(
-  customerId: string,
-  signal?: AbortSignal,
-) {
-  const response = await fetch(
-    `/api/support/agent?customerId=${encodeURIComponent(customerId)}`,
-    { method: "GET", cache: "no-store", signal },
-  );
-  let payload: { history?: unknown; error?: unknown };
-  try {
-    payload = (await response.json()) as typeof payload;
-  } catch {
-    throw new Error("The conversation service returned an invalid response.");
-  }
-  if (!response.ok) {
-    throw new Error(
-      typeof payload.error === "string"
-        ? payload.error
-        : "Conversation history is unavailable.",
-    );
-  }
-  if (
-    !Array.isArray(payload.history) ||
-    !payload.history.every(isChatTurn)
-  ) {
-    throw new Error("The conversation service returned invalid history.");
-  }
-  return payload.history;
-}
-
-function restoreConversationMessages(
-  customerId: string,
-  history: ChatTurn[],
-): ChatMessage[] {
-  return [
-    INITIAL_MESSAGE,
-    ...history.map((turn, index) => ({
-      id: `history-${customerId}-${index}`,
-      role: turn.role,
-      content: turn.content,
-      ...(turn.role === "assistant" ? { status: "complete" as const } : {}),
-    })),
-  ];
-}
-
-function subscribeToVoiceSupport() {
-  return () => {};
-}
-
-function getVoiceSupportSnapshot() {
-  if (typeof window === "undefined") return false;
-  const browserWindow = window as BrowserWindow;
-  return Boolean(
-    browserWindow.SpeechRecognition ||
-      browserWindow.webkitSpeechRecognition,
-  );
-}
-
-function getVoiceSupportServerSnapshot() {
-  return false;
-}
-
 export function SupportAgentConsole() {
   const router = useRouter();
   const [messages, setMessages] = useState<ChatMessage[]>([INITIAL_MESSAGE]);
@@ -480,26 +295,25 @@ export function SupportAgentConsole() {
   const [input, setInput] = useState("");
   const [loading, setLoading] = useState(false);
   const [status, setStatus] = useState("Loading signed-in workspace");
+  const onTranscriptReady = useCallback((transcript: string) => {
+    setInput((current) =>
+      [current.trim(), transcript].filter(Boolean).join(" "),
+    );
+    setStatus("Transcript ready. Review it, then send when you're ready.");
+  }, []);
+  const voice = useSupportAgentVoice({
+    onTranscriptReady,
+    onStatusChange: setStatus,
+  });
   const [toolSteps, setToolSteps] = useState<ToolStep[]>([]);
   const [trace, setTrace] = useState<AgentTrace | null>(null);
   const [metrics, setMetrics] = useState<AgentMetrics>(EMPTY_METRICS);
   const [fallbackMessage, setFallbackMessage] = useState("");
   const [fallbackReason, setFallbackReason] = useState("");
   const [observabilityOpen, setObservabilityOpen] = useState(true);
-  const [listening, setListening] = useState(false);
-  const voiceSupported = useSyncExternalStore(
-    subscribeToVoiceSupport,
-    getVoiceSupportSnapshot,
-    getVoiceSupportServerSnapshot,
-  );
-  const [voiceSpeaking, setVoiceSpeaking] = useState(false);
-  const [liveTranscript, setLiveTranscript] = useState("");
-  const [voiceError, setVoiceError] = useState("");
   const messagesRef = useRef<HTMLDivElement>(null);
   const abortRef = useRef<AbortController | null>(null);
   const activeAssistantIdRef = useRef<string | null>(null);
-  const recognitionRef = useRef<BrowserRecognition | null>(null);
-  const voiceDraftRef = useRef("");
   const modeRef = useRef(mode);
 
   useEffect(() => {
@@ -607,110 +421,49 @@ export function SupportAgentConsole() {
     container?.scrollTo({ top: container.scrollHeight, behavior: "smooth" });
   }, [messages]);
 
-  const interruptResponse = useCallback((message = "Response interrupted.") => {
-    abortRef.current?.abort();
-    abortRef.current = null;
-    if (typeof window !== "undefined" && "speechSynthesis" in window) {
-      window.speechSynthesis.cancel();
-    }
-    setVoiceSpeaking(false);
-    setLoading(false);
-    setStatus(message);
-    const activeId = activeAssistantIdRef.current;
-    if (activeId) {
-      setMessages((current) =>
-        current.map((item) =>
-          item.id === activeId
-            ? { ...item, status: "interrupted" }
-            : item,
-        ),
-      );
-      activeAssistantIdRef.current = null;
-    }
-  }, []);
+  const interruptResponse = useCallback(
+    (message = "Response interrupted.") => {
+      abortRef.current?.abort();
+      abortRef.current = null;
+      voice.cancelSpeech();
+      setLoading(false);
+      setStatus(message);
+      const activeId = activeAssistantIdRef.current;
+      if (activeId) {
+        setMessages((current) =>
+          current.map((item) =>
+            item.id === activeId
+              ? { ...item, status: "interrupted" }
+              : item,
+          ),
+        );
+        activeAssistantIdRef.current = null;
+      }
+    },
+    [voice.cancelSpeech],
+  );
 
   const startListening = useCallback(() => {
-    if (!voiceSupported) {
-      setVoiceError("Live voice input is not supported by this browser.");
+    if (!voice.supported) {
+      voice.startListening();
       return;
     }
-    if (loading || voiceSpeaking) {
+    if (loading || voice.speaking) {
       interruptResponse("Listening. Your conversation context is preserved.");
     }
-    const browserWindow = window as BrowserWindow;
-    const Recognition =
-      browserWindow.SpeechRecognition ??
-      browserWindow.webkitSpeechRecognition;
-    if (!Recognition) {
-      setVoiceError("Live voice input is not supported by this browser.");
-      return;
-    }
-    recognitionRef.current?.stop();
-    voiceDraftRef.current = "";
-    setLiveTranscript("");
-    setVoiceError("");
-    const recognition = new Recognition();
-    recognition.continuous = false;
-    recognition.interimResults = true;
-    recognition.lang = "en-US";
-    recognition.onresult = (event) => {
-      let interim = "";
-      const finalParts: string[] = [];
-      for (let index = event.resultIndex; index < event.results.length; index += 1) {
-        const result = event.results[index];
-        if (result.isFinal) finalParts.push(result[0].transcript.trim());
-        else interim += result[0].transcript;
-      }
-      if (finalParts.length > 0) {
-        voiceDraftRef.current = [
-          voiceDraftRef.current,
-          ...finalParts,
-        ].filter(Boolean).join(" ");
-      }
-      setLiveTranscript(
-        [voiceDraftRef.current, interim.trim()].filter(Boolean).join(" "),
-      );
-    };
-    recognition.onerror = (event) => {
-      setVoiceError(
-        event.error === "not-allowed"
-          ? "Allow microphone access in your browser to use voice mode."
-          : "Voice input stopped. You can retry or type your message.",
-      );
-    };
-    recognition.onend = () => {
-      setListening(false);
-      recognitionRef.current = null;
-      const transcript = voiceDraftRef.current.trim();
-      if (transcript) {
-        setInput((current) =>
-          [current.trim(), transcript].filter(Boolean).join(" "),
-        );
-        setStatus("Transcript ready. Review it, then send when you're ready.");
-      }
-    };
-    recognitionRef.current = recognition;
-    setListening(true);
-    setStatus("Listening for your message");
-    try {
-      recognition.start();
-    } catch {
-      setListening(false);
-      setVoiceError("The microphone could not be started. Please try again.");
-    }
-  }, [interruptResponse, loading, voiceSpeaking, voiceSupported]);
-
-  const stopListening = useCallback(() => {
-    recognitionRef.current?.stop();
-    setListening(false);
-  }, []);
+    voice.startListening();
+  }, [
+    interruptResponse,
+    loading,
+    voice.speaking,
+    voice.startListening,
+    voice.supported,
+  ]);
 
   const resetForCustomer = useCallback(
     (nextCustomerId: string) => {
       if (nextCustomerId === customerId) return;
-      stopListening();
-      if ("speechSynthesis" in window) window.speechSynthesis.cancel();
-      setVoiceSpeaking(false);
+      voice.reset();
       setCustomerId(nextCustomerId);
       setActiveWorkspaceReference(null);
       setMessages([INITIAL_MESSAGE]);
@@ -720,8 +473,6 @@ export function SupportAgentConsole() {
       setMetrics(EMPTY_METRICS);
       setFallbackMessage("");
       setFallbackReason("");
-      setLiveTranscript("");
-      setVoiceError("");
       setProfileError("");
       setProfilesLoading(true);
       setStatus("Loading workspace conversation");
@@ -736,7 +487,7 @@ export function SupportAgentConsole() {
         })
         .finally(() => setProfilesLoading(false));
     },
-    [customerId, stopListening],
+    [customerId, voice.reset],
   );
 
   const applyEvent = useCallback(
@@ -810,21 +561,12 @@ export function SupportAgentConsole() {
               : item,
           ),
         );
-        if (
-          modeRef.current === "voice" &&
-          "speechSynthesis" in window &&
-          event.answer
-        ) {
-          window.speechSynthesis.cancel();
-          const utterance = new SpeechSynthesisUtterance(event.answer);
-          utterance.onstart = () => setVoiceSpeaking(true);
-          utterance.onend = () => setVoiceSpeaking(false);
-          utterance.onerror = () => setVoiceSpeaking(false);
-          window.speechSynthesis.speak(utterance);
+        if (modeRef.current === "voice" && event.answer) {
+          voice.speakResponse(event.answer);
         }
       }
     },
-    [],
+    [voice.speakResponse],
   );
 
   const sendMessage = useCallback(
@@ -859,7 +601,7 @@ export function SupportAgentConsole() {
       setTrace(null);
       setFallbackMessage("");
       setFallbackReason("");
-      setVoiceError("");
+      voice.clearError();
 
       try {
         const response = await fetch("/api/support/agent", {
@@ -952,15 +694,16 @@ export function SupportAgentConsole() {
       loading,
       profileError,
       profilesLoading,
+      voice.clearError,
     ],
   );
 
   const handleVoiceControl = () => {
-    if (listening) {
-      stopListening();
+    if (voice.listening) {
+      voice.stopListening();
       return;
     }
-    if (loading || voiceSpeaking) {
+    if (loading || voice.speaking) {
       startListening();
       return;
     }
@@ -1166,7 +909,7 @@ export function SupportAgentConsole() {
                   role="tab"
                   aria-selected={mode === "chat"}
                   onClick={() => {
-                    stopListening();
+                    voice.stopListening();
                     setMode("chat");
                   }}
                 >
@@ -1179,7 +922,7 @@ export function SupportAgentConsole() {
                   role="tab"
                   aria-selected={mode === "voice"}
                   onClick={() => {
-                    stopListening();
+                    voice.stopListening();
                     setMode("voice");
                   }}
                 >
@@ -1286,12 +1029,12 @@ export function SupportAgentConsole() {
                     <div className={styles.voiceVisual}>
                       <div
                         className={`${styles.waveform} ${
-                          listening ? styles.waveformActive : ""
-                        } ${voiceSpeaking ? styles.waveformSpeaking : ""}`}
+                          voice.listening ? styles.waveformActive : ""
+                        } ${voice.speaking ? styles.waveformSpeaking : ""}`}
                         aria-label={
-                          listening
+                          voice.listening
                             ? "Microphone listening"
-                            : voiceSpeaking
+                            : voice.speaking
                               ? "Agent speaking"
                               : "Voice waveform idle"
                         }
@@ -1311,14 +1054,14 @@ export function SupportAgentConsole() {
                       </div>
                       <div className={styles.voiceStatus}>
                         <strong>
-                          {listening
+                          {voice.listening
                             ? "Listening"
-                            : voiceSpeaking
+                            : voice.speaking
                               ? "Agent speaking"
                               : "Voice session ready"}
                         </strong>
                         <span>
-                          {voiceSupported
+                          {voice.supported
                             ? "Your transcript stays in this conversation."
                             : "Voice recognition is not available in this browser."}
                         </span>
@@ -1326,32 +1069,32 @@ export function SupportAgentConsole() {
                     </div>
                     <button
                       className={
-                        listening || loading || voiceSpeaking
+                        voice.listening || loading || voice.speaking
                           ? styles.voiceButtonActive
                           : styles.voiceButton
                       }
                       type="button"
                       onClick={handleVoiceControl}
-                      disabled={(!voiceSupported && !listening) || profilesLoading || Boolean(profileError)}
+                      disabled={(!voice.supported && !voice.listening) || profilesLoading || Boolean(profileError)}
                     >
                       <span aria-hidden="true">
-                        {listening ? "■" : loading || voiceSpeaking ? "↯" : "●"}
+                        {voice.listening ? "■" : loading || voice.speaking ? "↯" : "●"}
                       </span>
-                      {listening
+                      {voice.listening
                         ? "Finish speaking"
-                        : loading || voiceSpeaking
+                        : loading || voice.speaking
                           ? "Interrupt and speak"
                           : "Start speaking"}
                     </button>
-                    {liveTranscript && (
+                    {voice.liveTranscript && (
                       <p className={styles.liveTranscript}>
                         <span>Live transcript</span>
-                        {liveTranscript}
+                        {voice.liveTranscript}
                       </p>
                     )}
-                    {voiceError && (
+                    {voice.error && (
                       <p className={styles.voiceError} role="alert">
-                        {voiceError}
+                        {voice.error}
                       </p>
                     )}
                   </section>

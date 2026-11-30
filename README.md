@@ -108,9 +108,10 @@ propose routes, plans, and wording; server code validates and executes them.
 **Implementation:** `src/lib/support/agent-validation.js` handles request
 limits and text normalization; `src/lib/support/agent-gemini-intent.js`
 classifies intent; `src/lib/support/agent-core.js` validates plans and makes
-response decisions; `src/lib/support/agent.server.ts` wires Gemini, retrieval,
-and tools. Workspace CRM adapters and RLS RPCs are in
-`src/lib/support/agent-crm.js` and `supabase/migrations/`.
+response decisions; `src/lib/support/agent.server.ts` wires Gemini and retrieval.
+Prompts are in `src/lib/support/agent-prompt-constants.js`; the tool catalog and
+server-side tool adapters are in `src/lib/support/tools/`. Workspace CRM RLS
+RPCs are in `supabase/migrations/`.
 
 ## RAG pipeline
 

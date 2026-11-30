@@ -27,6 +27,13 @@ session's conversation rows. Rows whose Auth session no longer exists are
 purged on a subsequent conversation access, without removing other active
 sessions.
 
+System prompts are kept in `src/lib/support/agent-prompt-constants.js` for
+focused review. The intent prompt classifies only the latest customer intent,
+uses history to resolve context, keeps ambiguity distinct from out-of-scope
+requests, and treats route selection as separate from authentication and
+authorization. The tool catalog and server-side adapters are kept in
+`src/lib/support/tools/`.
+
 After tool execution, the server creates a structured response decision that
 controls whether the turn can be answered, needs clarification, or requires
 human review. Gemini may phrase safe clarification and general low-confidence
@@ -44,6 +51,12 @@ part of the support-document index: for non-CRM turns, Gemini's planner can use
 recent non-CRM history to form a retrieval query, and the composer can use that
 same history to answer. CRM results and answers are omitted from later
 model-visible history.
+
+The browser voice lifecycle is encapsulated in
+`src/app/support-agent/hooks/use-support-agent-voice.ts`. Console constants and
+conversation, formatting, and workspace-reference helpers live in the
+feature-scoped `src/app/support-agent/constants.ts` and `utils/` modules.
+Domain services remain organized under `src/lib/support/`.
 
 The local prototype uses Supabase Auth. The API verifies the signed-in session,
 then reads only active workspace memberships and their approved subscription
@@ -146,7 +159,7 @@ without an active workspace membership is denied access; there is no mock
 profile fallback.
 
 Conversation persistence is defined by
-`supabase/migrations/20261201090000_support_agent_conversation_history.sql`.
+`supabase/migrations/20261130202447_support_agent_conversation_history.sql`.
 Apply it to each Supabase environment before using the support chat. Client
 roles have no conversation-table access; server RPCs verify active workspace
 membership, serialize turns, and expose only recent model-eligible history.

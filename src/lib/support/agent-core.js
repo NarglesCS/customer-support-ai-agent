@@ -1,6 +1,10 @@
 "use strict";
 
 const { sanitizeUntrustedText } = require("./agent-validation.js");
+const {
+  INTENT_ROUTE_TOOL_ALLOWLIST,
+  SUPPORT_AGENT_TOOL_CATALOG,
+} = require("./tools/catalog.js");
 
 function rounded(value, digits = 3) {
   return Number.isFinite(value)
@@ -58,37 +62,9 @@ function makeToolEvent(step) {
   };
 }
 
-const AGENT_PLAN_TOOLS = new Set([
-  "search_support_docs",
-  "read_workspace_subscription",
-  "check_contract_status",
-  "prepare_simulated_action",
-  "search_workspace_projects",
-  "search_workspace_leads",
-]);
-
-const INTENT_ROUTE_TOOL_ALLOWLIST = {
-  workspace_data: new Set([
-    "search_workspace_projects",
-    "search_workspace_leads",
-  ]),
-  workspace_write: new Set(),
-  account_data: new Set([
-    "search_support_docs",
-    "read_workspace_subscription",
-    "check_contract_status",
-  ]),
-  account_action: new Set([
-    "search_support_docs",
-    "read_workspace_subscription",
-    "check_contract_status",
-    "prepare_simulated_action",
-  ]),
-  support_guidance: new Set(["search_support_docs"]),
-  general: new Set(),
-  other: new Set(),
-  out_of_scope: new Set(),
-};
+const AGENT_PLAN_TOOLS = new Set(
+  SUPPORT_AGENT_TOOL_CATALOG.map(({ name }) => name),
+);
 
 function canPrepareRequestedAction(policy, identity, subscription, contract) {
   return (
@@ -136,6 +112,29 @@ function createFallbackPlan(
       tools: [tool],
       responseMode: "answer",
       searchQuery: `${workspaceReference.recordType === "projects" ? "project" : "lead"} #${workspaceReference.recordNumber}`,
+    };
+  }
+  if (
+    workspaceIntent?.route === "workspace_data" &&
+    workspaceIntent.kind === "workspace_data"
+  ) {
+    const tools = [];
+    if (
+      workspaceIntent.recordType === "projects" ||
+      workspaceIntent.recordType === "both"
+    ) {
+      tools.push("search_workspace_projects");
+    }
+    if (
+      workspaceIntent.recordType === "leads" ||
+      workspaceIntent.recordType === "both"
+    ) {
+      tools.push("search_workspace_leads");
+    }
+    return {
+      tools,
+      responseMode: tools.length > 0 ? "answer" : "clarify",
+      searchQuery: message,
     };
   }
   if (workspaceIntent?.route === "support_guidance") {
@@ -1199,6 +1198,10 @@ async function runSupportAgent(input, dependencies) {
       ? Boolean(requestedActionPolicy?.requiresAccountContext)
       : workspaceDataRequested ||
         jevAccountDataRequest;
+  if (accountSpecific && !identityChecked) {
+    const identityResult = await ensureIdentity();
+    if (identityResult.aborted) return { aborted: true };
+  }
   const needsSubscriptionData =
     Boolean(requestedActionPolicy?.requiresSubscription) ||
     (accountDataRequested &&
