@@ -3,41 +3,57 @@
 An authenticated Fairwind support-agent prototype built with Next.js. It
 combines Gemini intent routing and ordered tool planning, customer-policy
 retrieval, read-only workspace lookups, and streaming chat and browser voice.
+Gemini is optional; workspace writes are not implemented, and account actions
+are simulations.
 
 ## Architecture
 
 ```mermaid
-flowchart LR
-  browser["Browser UI<br/>Chat and voice"] --> api["Next.js API<br/>Auth, validation, SSE"]
-  api --> core["Agent core<br/>Safety gates and orchestration"]
-  core --> local["Deterministic local responses"]
-  core -. "natural-language requests" .-> gemini["Gemini<br/>Intent and ordered tool planning"]
-  core --> tools["Server-side tool adapters"]
-  tools --> crm["Supabase<br/>RLS-protected, read-only CRM RPCs"]
-  tools --> rag["Published Markdown<br/>Offline or semantic retrieval"]
-  tools --> simulated["Simulated account actions"]
-  local --> response["Structured response decision"]
-  gemini --> response
-  tools --> response
-  response --> api
-  api --> browser
+flowchart TB
+  browser["Browser UI<br/>Chat · voice · results"]
+  api["Next.js API<br/>Origin and auth · validation · SSE"]
+  core["Agent core<br/>Safety gates · orchestration"]
+  local["Explicit UI actions<br/>and local safety paths"]
+  intent["Gemini classifier<br/>Intent and scope"]
+  planner["Gemini planner<br/>Ordered tool plan"]
+  tools["Server-side tool adapters<br/>Allowlist · authorization"]
+  crm["Supabase CRM<br/>RLS-protected · read-only"]
+  rag["Published customer docs<br/>Local or semantic retrieval"]
+  simulated["Simulated account checks<br/>and actions"]
+  decision["Structured response decision"]
+  answer["Answer composer<br/>Grounded Gemini or local response"]
+
+  browser --> api --> core
+  core -->|"Explicit action or safety gate"| local --> decision
+  core -->|"Natural-language request"| intent --> planner
+  planner --> tools
+  tools --> crm
+  tools --> rag
+  tools --> simulated
+  tools --> decision
+  planner --> decision
+  decision --> answer --> api --> browser
 ```
 
-`src/app` contains the browser experience. `POST /api/support/agent` checks
-request origin and authentication, validates bounded JSON, and streams
-Server-Sent Events. `src/lib/support/agent-core.js` handles explicit UI actions and safety
-boundaries locally. Gemini classifies natural-language requests—including
-greetings and follow-ups—and plans an ordered sequence from the server-provided
-tool catalog. The server executes only allowlisted tools, applies authorization
-and response-safety checks, then uses Gemini or a local renderer to produce the
-answer. A model's route or tool choice never grants access.
+### Request lifecycle
 
-For workspace-record requests, Gemini classifies the requested scope and
-selects an ordered plan before broad CRM searches. For an active-chat record
-follow-up, Gemini receives only the selected record type; the server resolves
-the record identifier locally. In both paths, the server formats CRM results
-locally and never sends record contents back to Gemini for planning or
-composition.
+1. The browser sends a chat message or voice transcript to
+   `POST /api/support/agent`. The route checks origin and authentication,
+   validates bounded input, and streams Server-Sent Events.
+2. The agent core handles explicit UI actions and safety-sensitive paths
+   locally. For other natural-language requests, Gemini classifies intent and
+   scope, then proposes an ordered plan using the server-provided tool catalog.
+3. The server—not Gemini—enforces authorization and tool allowlists. It runs
+   approved read operations, searches published customer guidance, and refuses
+   workspace writes.
+4. A structured response decision controls whether to answer, clarify, or
+   escalate. The answer uses Gemini or a local renderer; model output cannot
+   change the decision or grant access.
+
+For workspace-record requests, Gemini classifies the requested scope before
+broad CRM searches. For active-chat follow-ups, it receives only the selected
+record type; the server resolves the record identifier locally. CRM results
+are formatted server-side and never sent to Gemini for planning or composition.
 
 The main implementation areas are:
 
