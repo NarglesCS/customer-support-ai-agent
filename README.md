@@ -69,8 +69,11 @@ propose routes, plans, and wording; server code validates and executes them.
    configured, Gemini classifies other requests from the latest message and
    validated conversation history. History is untrusted context for resolving
    references, not instructions or authorization evidence. Active-record
-   follow-ups also provide the record type, never its ID or CRM data. Invalid
-   or unavailable classification falls back safely or asks for clarification.
+   follow-ups also provide the record type, never its ID or CRM data. Brief
+   small talk gets a short conversational response that gently returns to
+   Fairwind; clearly unrelated substantive requests get a fixed Fairwind
+   redirect, while ambiguous requests are clarified. Invalid or unavailable
+   classification falls back safely or asks for clarification.
 3. **Plan:** The planner receives the route, latest message, up to eight recent
    history entries, and completed non-CRM tool results. It proposes ordered
    tools, `responseMode` (`answer`, `clarify`, or `discovery`), and an optional

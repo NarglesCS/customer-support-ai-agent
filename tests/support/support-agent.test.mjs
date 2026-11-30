@@ -170,6 +170,25 @@ test("Gemini parses bounded structured route intent and scope", () => {
     ).route,
     "other",
   );
+  assert.equal(
+    parseGeminiIntent(
+      {
+        candidates: [
+          {
+            content: {
+              parts: [
+                {
+                  text: '{"route":"out_of_scope","recordType":"other","useActiveWorkspaceReference":false}',
+                },
+              ],
+            },
+          },
+        ],
+      },
+      "gemini-test",
+    ).route,
+    "out_of_scope",
+  );
   assert.throws(
     () =>
       parseGeminiIntent(
@@ -260,6 +279,11 @@ test("Gemini intent classification uses untrusted conversation history and the l
     "recordType",
     "useActiveWorkspaceReference",
   ]);
+  assert.ok(
+    body.generationConfig.responseSchema.properties.route.enum.includes(
+      "out_of_scope",
+    ),
+  );
   assert.equal(intent.kind, "workspace_data");
   assert.equal(intent.inputTokens, 29);
   assert.equal(intent.useActiveWorkspaceReference, false);
@@ -1436,10 +1460,19 @@ test("workspace CRM adapter scopes RPCs to the authenticated profile and limits 
   assert.equal(calls[4].args.p_project_number, 1);
 });
 
-test("greetings use Gemini routing rather than a local text heuristic", async () => {
+test("greetings use the no-tool general route and allow a conversational Fairwind pivot", async () => {
   let classifierCalls = 0;
   let plannerCalls = 0;
   const dependencies = createDependencies({
+    compose: async ({ responseDecision, responseMode }) => {
+      assert.equal(responseDecision.kind, "capability_overview");
+      assert.equal(responseMode, "discovery");
+      return {
+        text: "I'm here and ready to help with Fairwind. What would you like to work on?",
+        model: "gemini-chat",
+        usage: { promptTokens: 10, completionTokens: 12 },
+      };
+    },
     tools: createTools({
       async verifyIdentity() {
         assert.fail("A general greeting should not check workspace identity.");
@@ -1480,12 +1513,54 @@ test("greetings use Gemini routing rather than a local text heuristic", async ()
 
   assert.equal(classifierCalls, 1);
   assert.equal(plannerCalls, 1);
-  assert.equal(result.metrics.model, "gemini-test intent + gemini-planner");
-  assert.match(result.answer, /I can help with Fairwind setup and product questions/i);
+  assert.equal(
+    result.metrics.model,
+    "gemini-test intent + gemini-chat",
+  );
+  assert.match(result.answer, /ready to help with Fairwind/i);
+  assert.match(result.answer, /What would you like to work on/i);
   assert.equal(
     events.find((event) => event.type === "trace").trace.agentPlan.responseMode,
     "discovery",
   );
+});
+
+test("clearly unrelated requests get a fixed Fairwind redirect without planning or composing", async () => {
+  const dependencies = createDependencies({
+    compose: async () => {
+      assert.fail("Out-of-scope requests use a fixed local response.");
+    },
+    plan: async () => {
+      assert.fail("Out-of-scope requests do not need a tool plan.");
+    },
+    retrieve: async () => {
+      assert.fail("Out-of-scope requests do not retrieve support documents.");
+    },
+  });
+  dependencies.classifySupportIntent = async () => ({
+    route: "out_of_scope",
+    kind: "other",
+    model: "gemini-test",
+    inputTokens: 10,
+    outputTokens: 3,
+  });
+
+  const { events, result } = await run(
+    {
+      customerId: "demo-cedarline",
+      history: [],
+      message: "Explain quantum mechanics",
+      simulation: "none",
+    },
+    dependencies,
+  );
+  const trace = events.find((event) => event.type === "trace").trace;
+
+  assert.match(result.answer, /isn't related to Fairwind support/i);
+  assert.match(result.answer, /I can't help with it here/i);
+  assert.deepEqual(trace.agentPlan, { tools: [], responseMode: "answer" });
+  assert.equal(trace.responseDecision.kind, "out_of_scope");
+  assert.match(trace.model, /Local scope response/);
 });
 
 test("Gemini can choose a capability overview without RAG or account checks", async () => {

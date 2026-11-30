@@ -87,6 +87,7 @@ const INTENT_ROUTE_TOOL_ALLOWLIST = {
   support_guidance: new Set(["search_support_docs"]),
   general: new Set(),
   other: new Set(),
+  out_of_scope: new Set(),
 };
 
 function canPrepareRequestedAction(policy, identity, subscription, contract) {
@@ -139,6 +140,9 @@ function createFallbackPlan(
   }
   if (workspaceIntent?.route === "support_guidance") {
     return { tools: ["search_support_docs"], responseMode: "answer", searchQuery: message };
+  }
+  if (workspaceIntent?.route === "out_of_scope") {
+    return { tools: [], responseMode: "answer", searchQuery: message };
   }
   return { tools: [], responseMode: "clarify", searchQuery: message };
 }
@@ -244,6 +248,7 @@ function createResponseDecision({
   requestedActionPolicy,
   responseMode,
   sensitive,
+  intentRoute,
 }) {
   if (sensitive) {
     return {
@@ -252,6 +257,15 @@ function createResponseDecision({
       allowDynamicResponse: false,
       guidance:
         "Do not repeat or solicit sensitive credentials or payment details. Direct the customer to Fairwind Support.",
+    };
+  }
+  if (intentRoute === "out_of_scope") {
+    return {
+      kind: "out_of_scope",
+      needsHumanReview: false,
+      allowDynamicResponse: false,
+      guidance:
+        "Clearly state that the request is unrelated to Fairwind support and redirect to Fairwind topics.",
     };
   }
   if (projectCreationNeedsHandoff) {
@@ -358,7 +372,7 @@ function createResponseDecision({
       needsHumanReview: false,
       allowDynamicResponse: true,
       guidance:
-        "Warmly explain the available support capabilities without implying account details were checked.",
+        "If asked about capabilities, explain them warmly without implying account details were checked. For brief small talk, respond naturally and briefly, then gently pivot to Fairwind support.",
     };
   }
   if (action) {
@@ -515,6 +529,7 @@ async function runSupportAgent(input, dependencies) {
           "support_guidance",
           "general",
           "other",
+          "out_of_scope",
         ].includes(classifiedIntent.route) ||
         (classifiedIntent.kind === "workspace_data" &&
           (classifiedIntent.route !== "workspace_data" ||
@@ -1010,7 +1025,8 @@ async function runSupportAgent(input, dependencies) {
   if (
     localOnlyIntent ||
     workspaceReferenceFollowup ||
-    intentClassificationFailed
+    intentClassificationFailed ||
+    workspaceIntent?.route === "out_of_scope"
   ) {
     agentPlan = fallbackPlan;
     const result = await executePlanTools(
@@ -1218,29 +1234,33 @@ async function runSupportAgent(input, dependencies) {
     requestedActionPolicy,
     responseMode: agentPlan.responseMode,
     sensitive,
+    intentRoute: workspaceIntent?.route ?? null,
   });
   const escalationRequired = responseDecision.needsHumanReview;
 
   const plannerModelLabel = plannerSucceeded
     ? `${plannerModel ?? model} tool plan + `
     : "";
-  const traceModel = workspaceIntent
-    ? `${workspaceIntent.model} intent + ${
-        workspaceInteractionRequested
+  const traceModel =
+    workspaceIntent?.route === "out_of_scope"
+      ? `${workspaceIntent.model} intent + Local scope response`
+      : workspaceIntent
+        ? `${workspaceIntent.model} intent + ${
+            workspaceInteractionRequested
+              ? workspaceDataRequested
+                ? `${plannerModelLabel}${localWorkspaceModelLabel}`
+                : "Local support response"
+              : plannerModel ?? model
+          }`
+        : localOnlyIntent
           ? workspaceDataRequested
-            ? `${plannerModelLabel}${localWorkspaceModelLabel}`
+            ? localWorkspaceModelLabel
             : "Local support response"
-          : plannerModel ?? model
-      }`
-    : localOnlyIntent
-      ? workspaceDataRequested
-        ? localWorkspaceModelLabel
-        : "Local support response"
-      : workspaceInteractionRequested
-      ? workspaceDataRequested
-        ? localWorkspaceModelLabel
-        : "Local support response"
-      : plannerModel ?? model;
+          : workspaceInteractionRequested
+            ? workspaceDataRequested
+              ? localWorkspaceModelLabel
+              : "Local support response"
+            : plannerModel ?? model;
   const trace = {
     confidence,
     confidenceThreshold: CONFIDENCE_THRESHOLD,
@@ -1267,6 +1287,11 @@ async function runSupportAgent(input, dependencies) {
                 ? ` (${workspaceIntent.recordType})`
                 : ""
             }; history was context, not authorization evidence.`,
+          ]
+        : []),
+      ...(workspaceIntent?.route === "out_of_scope"
+        ? [
+            "The request was classified as unrelated to Fairwind; the server returned a fixed redirect without tools.",
           ]
         : []),
       ...(localOnlyIntent
@@ -1351,11 +1376,14 @@ async function runSupportAgent(input, dependencies) {
     : context;
   let answer = localAnswer;
   let modelUsage = null;
-  let actualModel = localOnlyIntent || workspaceInteractionRequested
-    ? workspaceDataRequested
-      ? localWorkspaceModelLabel
-      : "Local support response"
-    : plannerModel ?? model;
+  let actualModel =
+    localOnlyIntent ||
+    workspaceInteractionRequested ||
+    workspaceIntent?.route === "out_of_scope"
+      ? workspaceDataRequested
+        ? localWorkspaceModelLabel
+        : "Local support response"
+      : plannerModel ?? model;
   let emittedProviderText = false;
   let finalProviderUsed = false;
   let localAnswerUsed = true;

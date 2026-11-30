@@ -501,6 +501,8 @@ function formatLocalAnswer({
       return "Hi there! Thanks for reaching out. What can I help you with today?";
     case "capability_overview":
       return "I can help with Fairwind setup and product questions, explain published support guidance, and—when you're signed in—look up read-only subscription, project, and lead details for your workspace. Project tiles can summarize a project, flag missing or overdue details, recommend a next step, or draft a customer update for your review. I won't change CRM records or account settings. What are you trying to find out?";
+    case "out_of_scope":
+      return "That request isn't related to Fairwind support, so I can't help with it here. I can help with Fairwind setup, product guidance, or questions about your signed-in workspace. If you meant something Fairwind-related, please clarify.";
     case "clarification":
       return "I can help with that. Are you asking about your signed-in workspace, or about Fairwind's general setup and support guidance?";
     case "project_guidance_gap":

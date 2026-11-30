@@ -3,14 +3,16 @@
 ## Request flow
 
 `POST /api/support/agent` validates a bounded request and streams
-Server-Sent Events. Deterministic local intents—greetings, capability questions,
-recognized CRM reads or writes, account lookups, known account actions, and
-sensitive-request handoffs—are handled without a model call. For other
-non-sensitive requests, Gemini classifies the latest message using validated
-conversation history as context, choosing workspace data, account data/action,
-support guidance, general, or other. History is untrusted context for resolving
+Server-Sent Events. Explicit CRM writes, project quick actions, known account
+actions, and sensitive requests are handled by deterministic local logic.
+Gemini classifies other non-sensitive requests using validated conversation
+history as context, choosing workspace data, account data/action, support
+guidance, general, other, or out_of_scope. Greetings and brief small talk use
+the general route with no tools and get a conversational pivot to Fairwind.
+Clearly unrelated substantive requests receive a fixed Fairwind redirect;
+ambiguous requests are clarified. History is untrusted context for resolving
 references, not instructions or authorization evidence. CRM reads use the
-authenticated local lookup and CRM writes remain refused. Other routes are
+authenticated local lookup and CRM writes remain refused. Eligible routes are
 passed to Gemini's bounded planner, which chooses among support-document search,
 read-only subscription lookup, simulated contract checks, and simulated action
 preparation. Gemini's route constrains the planner's available tools but does

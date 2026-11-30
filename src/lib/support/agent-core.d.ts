@@ -77,7 +77,8 @@ type SupportAgentIntent = {
     | "account_action"
     | "support_guidance"
     | "general"
-    | "other";
+    | "other"
+    | "out_of_scope";
   kind: "workspace_data" | "workspace_write" | "other";
   recordType?: "projects" | "leads" | "both";
   useActiveWorkspaceReference?: boolean;
