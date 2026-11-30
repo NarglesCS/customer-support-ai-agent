@@ -11,15 +11,29 @@ are simulations.
 ```mermaid
 flowchart LR
   UI["Browser"] --> API["API"]
-  API --> Agent["Agent"]
-  Agent -->|"Local"| Local["Local path"]
-  Agent -->|"Natural language"| Gemini["Gemini"]
-  Gemini --> Tools["Tools"]
-  Tools --> Data["CRM / docs / demo"]
-  Local --> Response["Decision + answer"]
-  Gemini --> Response
-  Data --> Response
-  Response --> API
+  API --> Gates
+
+  subgraph CORE["Agent core"]
+    direction TB
+    Gates["Local gates"]
+    Classify["Gemini route"]
+    Plan["Gemini plan"]
+    Guard["Plan guard"]
+    Run["Run tools"]
+    Decide["Decision"]
+    Answer["Answer"]
+
+    Gates -->|"Model"| Classify
+    Classify --> Plan --> Guard --> Run
+    Gates -->|"Local action"| Run
+    Gates -->|"No tool"| Decide
+    Run --> Decide --> Answer
+    Run -. "Re-plan" .-> Plan
+  end
+
+  Run --> Data["CRM / docs / demo"]
+  Data --> Decide
+  Answer --> API
 ```
 
 ### How the agent processes a request
