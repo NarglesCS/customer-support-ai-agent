@@ -22,22 +22,67 @@ flowchart LR
   Response --> API
 ```
 
-### Request walkthrough
+### How the agent processes a request
 
-1. **Request:** The browser sends a chat message or voice transcript to
-   `POST /api/support/agent`. The API checks origin and authentication, bounds
-   and normalizes input, then streams Server-Sent Events.
-2. **Route:** The agent handles explicit UI actions and safety-sensitive paths
-   locally. Other natural-language requests go to Gemini when configured; if
-   Gemini is unavailable, the agent clarifies rather than guessing.
-3. **Plan:** Gemini classifies intent and scope, then proposes an ordered plan
-   from the server-provided tool catalog. Its proposal does not grant access.
-4. **Execute:** Server-side tools enforce allowlists and authorization. They
-   search approved customer docs, perform read-only CRM lookups, or run
-   simulated account checks/actions. Workspace writes are refused.
-5. **Respond:** A server-generated decision controls whether to answer,
-   clarify, or escalate. Gemini or a local renderer produces the response,
-   which streams back to the browser.
+`runSupportAgent` in `src/lib/support/agent-core.js` is the orchestrator.
+Server-only dependencies in `src/lib/support/agent.server.ts` provide Gemini,
+retrieval, and tool implementations. The model proposes classifications and
+plans; the core validates those proposals, while server code owns permissions,
+execution, and the final response decision.
+
+1. **Validate at the API boundary.** `POST /api/support/agent` checks request
+   origin and authentication, applies body and field limits, and normalizes
+   untrusted text. Client-supplied assistant history is treated as unverified
+   user content. The route streams progress, traces, and answer tokens as
+   Server-Sent Events.
+2. **Run local preflight gates.** Before calling Gemini, the core checks for
+   explicit UI actions, sensitive requests, unsupported workspace writes, and
+   recognized account-action requests. These narrow checks enforce local
+   safety or action preconditions; they are not general natural-language intent
+   routing. Workspace-record follow-ups are classified by Gemini, but the
+   active record identifier stays on the server.
+3. **Classify remaining requests.** When configured and needed, Gemini receives
+   only the latest message and, when relevant, the selected record type—not the
+   record ID, CRM contents, or conversation history. It returns a structured
+   route such as `support_guidance`, `account_data`, `workspace_data`, or
+   `other`. The core validates the route and its scope. An invalid or
+   unavailable classification leads to a safe fallback or clarification, not
+   a guessed route.
+4. **Build and constrain a plan.** For model-routed requests, the planner gets
+   the latest message, recent untrusted conversation context, the selected
+   route, and completed non-CRM tool results. It proposes an ordered `tools`
+   list, `responseMode` (`answer`, `clarify`, or `discovery`), and optional
+   search query. The core validates the schema, rejects unknown or duplicate
+   tools, applies route-specific allowlists, and sanitizes and bounds the
+   search query. Local-only requests use a bounded fallback plan instead. If
+   planning fails, the core uses that safe fallback rather than executing an
+   invalid plan.
+5. **Execute tools on the server.** The core runs allowed tools in plan order
+   and records status, timing, and results. Where iterative planning applies,
+   completed results are sent back as evidence for the next step; a completed
+   tool cannot be repeated. Account- and workspace-scoped handlers verify
+   identity, membership, ownership, and action preconditions as needed. CRM
+   reads are read-only and CRM records never enter Gemini prompts.
+   Support-document results are checked for grounding; account actions only
+   prepare simulations.
+6. **Make the response decision locally.** After tool execution, the core
+   checks identity and tool errors, request sensitivity, action eligibility,
+   retrieval confidence, and the planner's response mode. It creates a
+   structured decision to answer, clarify, or require human review. Gemini
+   cannot change this decision or authorize a tool.
+7. **Compose and stream the answer.** When the decision allows it, Gemini
+   phrases a response from permitted context and approved support evidence;
+   otherwise a local renderer supplies the response. Sensitive,
+   identity-unverified, or failed account checks use guarded local responses.
+   If generation fails, the agent replaces any partial output with a complete
+   local fallback.
+
+**Example: “What plan am I on?”** Gemini classifies the request as
+`account_data`; the planner selects a subscription read. Before running it, the
+server verifies the signed-in identity and workspace membership, then reads
+only approved fields through the authenticated Supabase session. The response
+decision allows an account summary only when the checks succeed; otherwise,
+the agent responds safely without guessing. No account state is changed.
 
 For workspace-record requests, Gemini classifies the requested scope before
 broad CRM searches. For active-chat follow-ups, it receives only the selected
