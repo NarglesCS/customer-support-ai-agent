@@ -1,8 +1,12 @@
 import agentValidation from "@/lib/support/agent-validation.js";
 import {
   authorizeSupportAgentRequest,
+  clearSupportAgentSession,
+  getPublicSupportAgentProfile,
+  getSupportAgentProfiles,
   streamSupportAgent,
 } from "@/lib/support/agent.server";
+import { createSupabaseServerClient } from "@/lib/supabase/server";
 
 const MAX_BODY_BYTES = 32_000;
 
@@ -70,6 +74,55 @@ function jsonError(error: string, status: number) {
   );
 }
 
+export async function GET(request: Request) {
+  const access = await authorizeSupportAgentRequest(request);
+  if ("response" in access) return access.response;
+
+  try {
+    const profileSet = await getSupportAgentProfiles(
+      access.context.userId,
+      undefined,
+      access.context.sessionId,
+    );
+    if (profileSet.profiles.length === 0) {
+      return jsonError(
+        "No active Fairwind workspace membership was found for this account.",
+        403,
+      );
+    }
+    return Response.json(
+      {
+        mode: profileSet.mode,
+        profiles: profileSet.profiles.map(getPublicSupportAgentProfile),
+      },
+      { headers: { "Cache-Control": "no-store" } },
+    );
+  } catch (error) {
+    console.error(
+      "Support-agent profile lookup failed:",
+      error instanceof Error ? error.message : "UnknownError",
+    );
+    return jsonError(
+      "Your signed-in workspace subscription details are unavailable.",
+      503,
+    );
+  }
+}
+
+export async function DELETE(request: Request) {
+  const access = await authorizeSupportAgentRequest(request);
+  if ("response" in access) return access.response;
+
+  clearSupportAgentSession(
+    access.context.userId,
+    access.context.sessionId,
+  );
+  return new Response(null, {
+    status: 204,
+    headers: { "Cache-Control": "no-store" },
+  });
+}
+
 export async function POST(request: Request) {
   const access = await authorizeSupportAgentRequest(request);
   if ("response" in access) return access.response;
@@ -81,8 +134,35 @@ export async function POST(request: Request) {
   const body = await readJsonBody(request);
   if ("error" in body) return jsonError(body.error, body.status);
 
+  let profileSet: Awaited<ReturnType<typeof getSupportAgentProfiles>>;
+  let supabase: Awaited<ReturnType<typeof createSupabaseServerClient>>;
+  try {
+    supabase = await createSupabaseServerClient();
+    profileSet = await getSupportAgentProfiles(
+      access.context.userId,
+      supabase,
+      access.context.sessionId,
+    );
+  } catch (error) {
+    console.error(
+      "Support-agent profile lookup failed:",
+      error instanceof Error ? error.message : "UnknownError",
+    );
+    return jsonError(
+      "Your signed-in workspace subscription details are unavailable.",
+      503,
+    );
+  }
+  if (profileSet.profiles.length === 0) {
+    return jsonError(
+      "No active Fairwind workspace membership was found for this account.",
+      403,
+    );
+  }
+
   const validation = validateSupportAgentRequest(body.value, {
     allowSimulation: access.context.demoMode,
+    customerIds: profileSet.profiles.map(({ id }) => id),
   });
   if (!validation.ok) return jsonError(validation.error, 400);
 
@@ -99,6 +179,11 @@ export async function POST(request: Request) {
   const stream = streamSupportAgent(validation.value, {
     signal: abortController.signal,
     cancel: () => abortController.abort(),
+    profiles: profileSet.profiles,
+    profileMode: profileSet.mode,
+    sessionAccountContext:
+      profileSet.sessionContexts.get(validation.value.customerId) ?? null,
+    supabase,
   });
 
   return new Response(stream, {

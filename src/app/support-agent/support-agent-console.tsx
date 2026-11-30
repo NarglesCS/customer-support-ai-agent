@@ -1,6 +1,7 @@
 "use client";
 
 import Link from "next/link";
+import ReactMarkdown from "react-markdown";
 import {
   type CSSProperties,
   type FormEvent,
@@ -10,114 +11,357 @@ import {
   useState,
   useSyncExternalStore,
 } from "react";
+import { useRouter } from "next/navigation";
 
-import agentPolicies from "@/lib/support/agent-policies.js";
+import { createSupabaseBrowserClient } from "@/lib/supabase/client";
 
+import type {
+  AgentEvent,
+  AgentMetrics,
+  AgentTrace,
+  BrowserRecognition,
+  BrowserWindow,
+  ChatMessage,
+  ChatTurn,
+  CustomerProfile,
+  ProjectQuickAction,
+  ProjectQuickActionConfig,
+  RecognitionErrorEvent,
+  RecognitionEvent,
+  Role,
+  ToolStep,
+  ToolStatus,
+  WorkspaceDataResult,
+  WorkspaceLeadRecord,
+  WorkspaceProjectRecord,
+  WorkspaceRecordReference,
+} from "./support-agent-console.types";
+import { MetricCard, TraceSection } from "./observability-components";
 import styles from "./support-agent.module.css";
 
-const { listDemoCustomers } = agentPolicies;
-const CUSTOMERS = listDemoCustomers();
+const PROJECT_QUICK_ACTIONS: ProjectQuickActionConfig[] = [
+  {
+    action: "summarize",
+    label: "Summarize",
+    prompt: "Summarize this project",
+  },
+  {
+    action: "attention",
+    label: "What needs attention?",
+    prompt: "What needs attention on this project?",
+  },
+  {
+    action: "next_step",
+    label: "Recommend next step",
+    prompt: "Recommend the next step for this project",
+  },
+  {
+    action: "draft_update",
+    label: "Draft customer update",
+    prompt: "Draft a customer update for this project",
+  },
+];
 
-type Role = "user" | "assistant";
-type MessageStatus = "streaming" | "complete" | "interrupted" | "error" | "escalated";
+function humanizeWorkspaceValue(value: string | null | undefined) {
+  const normalized = value?.replace(/[_-]+/g, " ").trim();
+  return normalized
+    ? normalized.charAt(0).toUpperCase() + normalized.slice(1)
+    : null;
+}
 
-type ChatMessage = {
-  id: string;
-  role: Role;
-  content: string;
-  status?: MessageStatus;
-};
+function formatWorkspaceDate(value: string | null | undefined) {
+  if (!value) return null;
+  const date = new Date(
+    /^\d{4}-\d{2}-\d{2}$/.test(value) ? `${value}T00:00:00Z` : value,
+  );
+  if (!Number.isFinite(date.getTime())) return value;
+  return new Intl.DateTimeFormat(undefined, {
+    dateStyle: "medium",
+    timeZone: "UTC",
+  }).format(date);
+}
 
-type ToolStatus = "running" | "complete" | "failed" | "skipped";
+function formatWorkspaceIntro(results: WorkspaceDataResult[]) {
+  const summaries = results.map((result) => {
+    const label = result.recordType === "projects" ? "project" : "lead";
+    if (result.records.length === 0) return `no matching ${label}s`;
+    const count =
+      result.truncated || result.totalCount > result.records.length
+        ? `${result.records.length} of ${result.totalCount}`
+        : String(result.totalCount);
+    return `${count} ${label}${result.totalCount === 1 ? "" : "s"}`;
+  });
+  const projectActions = results.some(
+    (result) => result.recordType === "projects" && result.records.length > 0,
+  )
+    ? "Use a project card to summarize, check attention items, get a next-step recommendation, or draft a customer update."
+    : "Open a result to explore its details.";
+  return `I found ${summaries.join(" and ")} in your workspace. ${projectActions}`;
+}
 
-type ToolStep = {
-  tool: string;
-  label: string;
-  status: ToolStatus;
-  summary: string;
-  latencyMs: number;
-};
+function getSingleWorkspaceReference(
+  results: WorkspaceDataResult[] | undefined,
+): WorkspaceRecordReference | null {
+  if (!results) return null;
+  const totalCount = results.reduce((total, result) => total + result.totalCount, 0);
+  const records = results.flatMap((result) =>
+    result.records.flatMap((record) => {
+      const recordNumber =
+        "projectNumber" in record ? record.projectNumber : record.leadNumber;
+      return recordNumber !== null &&
+        Number.isSafeInteger(recordNumber) &&
+        recordNumber > 0
+        ? [{ recordType: result.recordType, recordNumber }]
+        : [];
+    }),
+  );
+  if (totalCount !== 1 || records.length !== 1) return null;
+  return records[0];
+}
 
-type AgentMetrics = {
-  estimatedCostUsd: number | null;
-  inputTokens: number;
-  latencyMs: number;
-  model: string;
-  outputTokens: number;
-};
+function WorkspaceResultCard({
+  record,
+  disabled,
+  onExplore,
+}: {
+  record: WorkspaceProjectRecord | WorkspaceLeadRecord;
+  disabled: boolean;
+  onExplore: (
+    prompt: string,
+    reference: WorkspaceRecordReference | null,
+    action: ProjectQuickAction | null,
+  ) => void;
+}) {
+  const isProject = "projectNumber" in record;
+  const label = isProject ? "project" : "lead";
+  const number = isProject ? record.projectNumber : record.leadNumber;
+  const title = isProject
+    ? record.name || "Untitled project"
+    : record.accountName || "Unnamed lead";
+  const status = isProject ? record.status : record.stage;
+  const supportingText = isProject
+    ? [record.accountName, record.serviceCategory]
+    : [record.marketSegment, record.serviceCategory];
+  const openTaskSummary = isProject
+    ? record.openTaskCount === null
+      ? "Not available in this lookup"
+      : record.openTaskCount === 0
+        ? "None open"
+        : [
+            ...(record.openTasks ?? []).slice(0, 3).map((task) =>
+              `${task.title} (${humanizeWorkspaceValue(task.status) ?? "Open"}${
+                task.dueOn
+                  ? `, due ${formatWorkspaceDate(task.dueOn)}`
+                  : ", no due date"
+              })`,
+            ),
+            ...(record.openTaskCount > 3
+              ? [`${record.openTaskCount - 3} more`]
+              : []),
+          ].join("; ")
+    : null;
+  const details: Array<[string, string | null]> = isProject
+    ? [
+        ["Account", record.accountName],
+        ["Service", record.serviceCategory],
+        ["Scope", record.scopeSummary],
+        ["Next step", record.nextAction],
+        ["Target completion", formatWorkspaceDate(record.contractedCompletionOn)],
+        ["Last updated", formatWorkspaceDate(record.updatedAt)],
+        ["Open project tasks", openTaskSummary],
+      ]
+    : [
+        ["Account", record.accountName],
+        ["Market", record.marketSegment],
+        ["Service", record.serviceCategory],
+        ["Pipeline", humanizeWorkspaceValue(record.pipelineStage)],
+        ["Work model", humanizeWorkspaceValue(record.workModel)],
+        ["Scope", record.scopeSummary],
+        ["Expected close", formatWorkspaceDate(record.expectedCloseOn)],
+        ["Last updated", formatWorkspaceDate(record.updatedAt)],
+      ];
+  const prompt =
+    number !== null
+      ? `Tell me more about ${label} #${number}`
+      : `Show ${label} ${title}`;
+  const reference: WorkspaceRecordReference | null =
+    number !== null && Number.isSafeInteger(number) && number > 0
+      ? {
+          recordType: isProject ? "projects" : "leads",
+          recordNumber: number,
+        }
+      : null;
 
-type AgentTrace = {
-  confidence: number;
-  confidenceThreshold: number;
-  escalated: boolean;
-  grounding: { verified: boolean; matchedTerms: string[] };
-  model: string;
-  policySource: string;
-  promptTrace: string[];
-  retrievedDocuments: Array<{ id: string; title: string; score: number }>;
-  toolSteps: ToolStep[];
-  warning: string | null;
-};
+  return (
+    <article className={styles.workspaceResultCard}>
+      <div className={styles.workspaceResultHeader}>
+        <div>
+          <h5>
+            {title}
+            {number !== null && (
+              <span className={styles.workspaceRecordNumber}>#{number}</span>
+            )}
+          </h5>
+          <p className={styles.workspaceRecordSubheading}>
+            {supportingText.filter(Boolean).join(" · ") || `Fairwind ${label}`}
+          </p>
+        </div>
+        {status && (
+          <span className={styles.workspaceStatus}>
+            {humanizeWorkspaceValue(status)}
+          </span>
+        )}
+      </div>
+      <details className={styles.workspaceResultDetails}>
+        <summary>View details</summary>
+        <dl>
+          {details
+            .filter(([, value]) => Boolean(value))
+            .map(([detailLabel, value]) => (
+              <div key={detailLabel}>
+                <dt>{detailLabel}</dt>
+                <dd>{value}</dd>
+              </div>
+            ))}
+        </dl>
+      </details>
+      {isProject ? (
+        <div
+          className={styles.workspaceQuickActions}
+          role="group"
+          aria-label={`Project quick actions for ${title}`}
+        >
+          {PROJECT_QUICK_ACTIONS.map((quickAction) => (
+            <button
+              className={styles.workspaceExploreButton}
+              key={quickAction.action}
+              type="button"
+              disabled={disabled || !reference}
+              onClick={() =>
+                onExplore(quickAction.prompt, reference, quickAction.action)
+              }
+            >
+              {quickAction.label}
+            </button>
+          ))}
+        </div>
+      ) : (
+        <button
+          className={styles.workspaceExploreButton}
+          type="button"
+          disabled={disabled}
+          onClick={() => onExplore(prompt, reference, null)}
+        >
+          Ask about this {label}
+        </button>
+      )}
+    </article>
+  );
+}
 
-type AgentEvent =
-  | { type: "status"; message: string }
-  | { type: "tool"; tool: string; label: string; status: ToolStatus; summary: string; latencyMs: number }
-  | { type: "trace"; trace: AgentTrace }
-  | { type: "delta"; text: string }
-  | { type: "replace"; text: string }
-  | { type: "fallback"; reason: string; message: string }
-  | { type: "error"; message: string }
-  | {
-      type: "done";
-      answer: string;
-      escalated: boolean;
-      confidence: number;
-      metrics: AgentMetrics;
-    };
+function WorkspaceResultsView({
+  results,
+  disabled,
+  onExplore,
+}: {
+  results: WorkspaceDataResult[];
+  disabled: boolean;
+  onExplore: (
+    prompt: string,
+    reference: WorkspaceRecordReference | null,
+    action: ProjectQuickAction | null,
+  ) => void;
+}) {
+  const [filter, setFilter] = useState("");
+  const totalRecords = results.reduce(
+    (total, result) => total + result.records.length,
+    0,
+  );
+  const normalizedFilter = filter.trim().toLocaleLowerCase();
 
-type RecognitionResult = {
-  isFinal: boolean;
-  0: { transcript: string };
-};
+  return (
+    <div className={styles.workspaceResults}>
+      <p className={styles.workspaceResultsIntro}>
+        {formatWorkspaceIntro(results)}
+      </p>
+      {totalRecords > 3 && (
+        <label className={styles.workspaceFilter}>
+          <span>Filter these results</span>
+          <input
+            type="search"
+            value={filter}
+            onChange={(event) => setFilter(event.target.value)}
+            placeholder="Search names, status, or details"
+          />
+        </label>
+      )}
+      {results.map((result) => {
+        const label = result.recordType === "projects" ? "project" : "lead";
+        const title = result.recordType === "projects" ? "Projects" : "Leads";
+        const records = result.records.filter((record) =>
+          !normalizedFilter ||
+          Object.values(record)
+            .filter((value) => value !== null)
+            .map((value) =>
+              typeof value === "string" ? value.replace(/[_-]+/g, " ") : value,
+            )
+            .join(" ")
+            .toLocaleLowerCase()
+            .includes(normalizedFilter),
+        );
+        const countLabel =
+          result.truncated || result.totalCount > result.records.length
+            ? `${result.records.length} of ${result.totalCount}`
+            : String(result.totalCount);
 
-type RecognitionEvent = {
-  resultIndex: number;
-  results: ArrayLike<RecognitionResult>;
-};
-
-type RecognitionErrorEvent = { error: string };
-
-type BrowserRecognition = {
-  continuous: boolean;
-  interimResults: boolean;
-  lang: string;
-  onresult: ((event: RecognitionEvent) => void) | null;
-  onerror: ((event: RecognitionErrorEvent) => void) | null;
-  onend: (() => void) | null;
-  start: () => void;
-  stop: () => void;
-};
-
-type BrowserWindow = Window & {
-  SpeechRecognition?: new () => BrowserRecognition;
-  webkitSpeechRecognition?: new () => BrowserRecognition;
-};
-
-type Props = {
-  demoMode: boolean;
-  role: "admin" | "agent";
-};
+        return (
+          <section className={styles.workspaceResultGroup} key={result.recordType}>
+            <header>
+              <h4>{title}</h4>
+              <span>{countLabel} {label}{result.totalCount === 1 ? "" : "s"}</span>
+            </header>
+            {records.length === 0 ? (
+              <p className={styles.workspaceEmptyResults}>
+                {result.records.length === 0
+                  ? `No matching ${label}s were found.`
+                  : "No results match this filter."}
+              </p>
+            ) : (
+              <div className={styles.workspaceResultList}>
+                {records.map((record, index) => {
+                  const key =
+                    "projectNumber" in record
+                      ? record.projectNumber ?? `project-${index}`
+                      : record.leadNumber ?? `lead-${index}`;
+                  return (
+                    <WorkspaceResultCard
+                      key={key}
+                      record={record}
+                      disabled={disabled}
+                      onExplore={onExplore}
+                    />
+                  );
+                })}
+              </div>
+            )}
+          </section>
+        );
+      })}
+    </div>
+  );
+}
 
 const INITIAL_MESSAGE: ChatMessage = {
   id: "welcome",
   role: "assistant",
   content:
-    "I can check a synthetic customer's identity, subscription, and contract, then find relevant support guidance. Every account action in this console is a non-persistent simulation.",
+    "I can check your signed-in Fairwind workspace subscription, projects, and leads, and find relevant support guidance. Project tiles can summarize records, surface attention items, recommend next steps, and draft customer updates for review. CRM records remain read-only; contract checks and account actions are simulated.",
   status: "complete",
 };
 
 const EMPTY_METRICS: AgentMetrics = {
   estimatedCostUsd: 0,
+  embeddingTokens: 0,
   inputTokens: 0,
   latencyMs: 0,
   model: "Local grounded demo",
@@ -138,6 +382,12 @@ function formatConfidence(value: number) {
 }
 
 function errorMessage(event: unknown) {
+  if (
+    event instanceof TypeError &&
+    /failed to fetch/i.test(event.message)
+  ) {
+    return "Couldn't reach the support service. Check your connection and try again.";
+  }
   if (event instanceof Error && event.message) return event.message;
   return "The support agent could not complete this request.";
 }
@@ -159,19 +409,27 @@ function getVoiceSupportServerSnapshot() {
   return false;
 }
 
-export function SupportAgentConsole({ demoMode, role }: Props) {
+export function SupportAgentConsole() {
+  const router = useRouter();
   const [messages, setMessages] = useState<ChatMessage[]>([INITIAL_MESSAGE]);
-  const [turns, setTurns] = useState<Array<{ role: Role; content: string }>>([]);
-  const [customerId, setCustomerId] = useState("demo-cedarline");
-  const [simulation, setSimulation] = useState("none");
+  const [turns, setTurns] = useState<ChatTurn[]>([]);
+  const [customerId, setCustomerId] = useState("");
+  const [activeWorkspaceReference, setActiveWorkspaceReference] =
+    useState<WorkspaceRecordReference | null>(null);
+  const [customers, setCustomers] = useState<CustomerProfile[]>([]);
+  const [profilesLoading, setProfilesLoading] = useState(true);
+  const [profileError, setProfileError] = useState("");
+  const [signOutError, setSignOutError] = useState("");
+  const [signingOut, setSigningOut] = useState(false);
   const [mode, setMode] = useState<"chat" | "voice">("chat");
   const [input, setInput] = useState("");
   const [loading, setLoading] = useState(false);
-  const [status, setStatus] = useState("Ready for a sample support request");
+  const [status, setStatus] = useState("Loading signed-in workspace");
   const [toolSteps, setToolSteps] = useState<ToolStep[]>([]);
   const [trace, setTrace] = useState<AgentTrace | null>(null);
   const [metrics, setMetrics] = useState<AgentMetrics>(EMPTY_METRICS);
   const [fallbackMessage, setFallbackMessage] = useState("");
+  const [fallbackReason, setFallbackReason] = useState("");
   const [observabilityOpen, setObservabilityOpen] = useState(true);
   const [listening, setListening] = useState(false);
   const voiceSupported = useSyncExternalStore(
@@ -189,6 +447,86 @@ export function SupportAgentConsole({ demoMode, role }: Props) {
   const recognitionRef = useRef<BrowserRecognition | null>(null);
   const voiceDraftRef = useRef("");
   const modeRef = useRef(mode);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    const loadProfiles = async () => {
+      try {
+        const response = await fetch("/api/support/agent", {
+          method: "GET",
+          cache: "no-store",
+          signal: controller.signal,
+        });
+        let payload: {
+          mode?: "authenticated";
+          profiles?: CustomerProfile[];
+          error?: unknown;
+        };
+        try {
+          payload = (await response.json()) as typeof payload;
+        } catch {
+          throw new Error("The profile service returned an invalid response.");
+        }
+        if (!response.ok) {
+          throw new Error(
+            typeof payload.error === "string"
+              ? payload.error
+              : "Subscription profiles are unavailable.",
+          );
+        }
+        if (
+          payload.mode !== "authenticated" ||
+          !Array.isArray(payload.profiles) ||
+          payload.profiles.length === 0
+        ) {
+          throw new Error("The profile service returned no usable profiles.");
+        }
+        if (controller.signal.aborted) return;
+
+        setCustomers(payload.profiles);
+        setCustomerId((current) =>
+          payload.profiles?.some((profile) => profile.id === current)
+            ? current
+            : payload.profiles?.[0]?.id ?? "",
+        );
+        setStatus("Authenticated workspace session ready");
+      } catch (error) {
+        if (!controller.signal.aborted) {
+          setProfileError(errorMessage(error));
+          setStatus("Subscription profiles are unavailable");
+        }
+      } finally {
+        if (!controller.signal.aborted) setProfilesLoading(false);
+      }
+    };
+
+    void loadProfiles();
+    return () => controller.abort();
+  }, []);
+
+  const signOut = async () => {
+    setSigningOut(true);
+    setSignOutError("");
+    try {
+      const clearSessionResponse = await fetch("/api/support/agent", {
+        method: "DELETE",
+        cache: "no-store",
+      });
+      if (!clearSessionResponse.ok) {
+        console.warn("Support-agent session context could not be cleared.");
+      }
+      const { error } = await createSupabaseBrowserClient().auth.signOut();
+      if (error) {
+        setSignOutError("Sign-out failed. Please try again.");
+        return;
+      }
+      router.refresh();
+    } catch {
+      setSignOutError("The sign-in service is unavailable. Please try again.");
+    } finally {
+      setSigningOut(false);
+    }
+  };
 
   useEffect(() => {
     turnsRef.current = turns;
@@ -308,6 +646,7 @@ export function SupportAgentConsole({ demoMode, role }: Props) {
       if ("speechSynthesis" in window) window.speechSynthesis.cancel();
       setVoiceSpeaking(false);
       setCustomerId(nextCustomerId);
+      setActiveWorkspaceReference(null);
       setMessages([INITIAL_MESSAGE]);
       turnsRef.current = [];
       setTurns([]);
@@ -316,9 +655,10 @@ export function SupportAgentConsole({ demoMode, role }: Props) {
       setTrace(null);
       setMetrics(EMPTY_METRICS);
       setFallbackMessage("");
+      setFallbackReason("");
       setLiveTranscript("");
       setVoiceError("");
-      setStatus("Ready for a sample support request");
+      setStatus("Ready for a support request in this workspace");
     },
     [customerId, stopListening],
   );
@@ -352,6 +692,7 @@ export function SupportAgentConsole({ demoMode, role }: Props) {
         );
       } else if (event.type === "fallback") {
         setFallbackMessage(event.message);
+        setFallbackReason(event.reason);
       } else if (event.type === "error") {
         setMessages((current) =>
           current.map((item) =>
@@ -362,11 +703,22 @@ export function SupportAgentConsole({ demoMode, role }: Props) {
         );
         setStatus("The response could not be completed");
       } else if (event.type === "done") {
+        if (!event.workspaceAction) {
+          setActiveWorkspaceReference(
+            getSingleWorkspaceReference(event.workspaceData),
+          );
+        }
         setMetrics(event.metrics);
         setStatus(
           event.escalated
             ? "Human review recommended"
-            : "Grounded response ready",
+            : event.responseKind === "greeting"
+              ? "Ready to help"
+              : event.responseKind === "workspace_data"
+                ? "Workspace data summary ready"
+                : event.responseKind === "workspace_action"
+                  ? "Project quick action ready"
+              : "Grounded response ready",
         );
         setMessages((current) =>
           current.map((item) =>
@@ -375,17 +727,22 @@ export function SupportAgentConsole({ demoMode, role }: Props) {
                   ...item,
                   content: event.answer,
                   status: event.escalated ? "escalated" : "complete",
+                  workspaceData: event.workspaceAction
+                    ? undefined
+                    : event.workspaceData,
                 }
               : item,
           ),
         );
-        const nextTurns = [
-          ...turnsRef.current,
-          { role: "user" as const, content: userMessage },
-          { role: "assistant" as const, content: event.answer },
-        ].slice(-12);
-        turnsRef.current = nextTurns;
-        setTurns(nextTurns);
+        if (!event.omitFromModelContext) {
+          const nextTurns = [
+            ...turnsRef.current,
+            { role: "user" as const, content: userMessage },
+            { role: "assistant" as const, content: event.answer },
+          ].slice(-12);
+          turnsRef.current = nextTurns;
+          setTurns(nextTurns);
+        }
 
         if (
           modeRef.current === "voice" &&
@@ -405,10 +762,19 @@ export function SupportAgentConsole({ demoMode, role }: Props) {
   );
 
   const sendMessage = useCallback(
-    async (event?: FormEvent<HTMLFormElement>) => {
+    async (
+      event?: FormEvent<HTMLFormElement>,
+      messageOverride?: string,
+      workspaceReferenceOverride?: WorkspaceRecordReference | null,
+      workspaceAction?: ProjectQuickAction | null,
+    ) => {
       event?.preventDefault();
-      const message = input.trim();
-      if (!message || loading) return;
+      const message = (messageOverride ?? input).trim();
+      if (!message || loading || profileError || profilesLoading) return;
+      const workspaceReference =
+        workspaceReferenceOverride === undefined
+          ? activeWorkspaceReference
+          : workspaceReferenceOverride;
 
       const userMessageId = makeId();
       const assistantId = makeId();
@@ -427,6 +793,7 @@ export function SupportAgentConsole({ demoMode, role }: Props) {
       setToolSteps([]);
       setTrace(null);
       setFallbackMessage("");
+      setFallbackReason("");
       setVoiceError("");
 
       try {
@@ -437,7 +804,8 @@ export function SupportAgentConsole({ demoMode, role }: Props) {
             customerId,
             history: priorTurns,
             message,
-            simulation,
+            ...(workspaceReference ? { workspaceReference } : {}),
+            ...(workspaceAction ? { workspaceAction } : {}),
           }),
           signal: controller.signal,
         });
@@ -512,7 +880,15 @@ export function SupportAgentConsole({ demoMode, role }: Props) {
         }
       }
     },
-    [applyEvent, customerId, input, loading, simulation],
+    [
+      activeWorkspaceReference,
+      applyEvent,
+      customerId,
+      input,
+      loading,
+      profileError,
+      profilesLoading,
+    ],
   );
 
   const handleVoiceControl = () => {
@@ -527,8 +903,16 @@ export function SupportAgentConsole({ demoMode, role }: Props) {
     startListening();
   };
 
-  const activeCustomer =
-    CUSTOMERS.find((customer) => customer.id === customerId) ?? CUSTOMERS[0];
+  const activeCustomer = customers.find((customer) => customer.id === customerId) ??
+    customers[0] ?? {
+      id: "",
+      displayName: profilesLoading ? "Loading workspace..." : "No workspace available",
+      businessName: "Fairwind",
+      tier: null,
+      subscriptionStatus: null,
+      seatLimit: null,
+      addOns: [],
+    };
 
   return (
     <main className={styles.page}>
@@ -540,15 +924,26 @@ export function SupportAgentConsole({ demoMode, role }: Props) {
           <span className={styles.productName}>Support desk</span>
         </Link>
         <div className={styles.topbarRight}>
-          <span className={styles.roleBadge}>
-            {demoMode ? "Local demo" : role === "admin" ? "Support admin" : "Support agent"}
-          </span>
+          <span className={styles.roleBadge}>Signed in · Fairwind</span>
           <span className={styles.safetyLabel}>
             <span className={styles.safetyDot} />
-            Synthetic data only
+            Authenticated session
           </span>
+          <button
+            className={styles.signOutButton}
+            disabled={signingOut}
+            onClick={() => void signOut()}
+            type="button"
+          >
+            {signingOut ? "Signing out..." : "Sign out"}
+          </button>
         </div>
       </header>
+      {signOutError && (
+        <p className={styles.signOutError} role="alert">
+          {signOutError}
+        </p>
+      )}
 
       <div className={styles.content}>
         <section className={styles.heading}>
@@ -556,8 +951,8 @@ export function SupportAgentConsole({ demoMode, role }: Props) {
             <p className={styles.eyebrow}>CUSTOMER SUPPORT · AI ASSISTANT</p>
             <h1>Resolve with confidence.</h1>
             <p className={styles.subtitle}>
-              Verify a sample account, ground answers in support guidance, and
-              keep a human in control of every real-world decision.
+              Use your signed-in Fairwind workspace data and approved support guidance;
+              contract checks and account actions remain simulations.
             </p>
           </div>
           <div className={styles.sessionStatus}>
@@ -574,27 +969,33 @@ export function SupportAgentConsole({ demoMode, role }: Props) {
             <div className={styles.panelHeading}>
               <div>
                 <span className={styles.sectionEyebrow}>CUSTOMER CONTEXT</span>
-                <h2>Sample account</h2>
+                <h2>Signed-in workspace</h2>
               </div>
-              <span className={styles.sampleBadge}>DEMO</span>
+              <span className={styles.sampleBadge}>
+                VERIFIED
+              </span>
             </div>
 
-            <label className={styles.fieldLabel} htmlFor="sample-customer">
-              Choose a synthetic customer
-            </label>
-            <select
-              id="sample-customer"
-              className={styles.select}
-              value={customerId}
-              onChange={(event) => resetForCustomer(event.target.value)}
-              disabled={loading}
-            >
-              {CUSTOMERS.map((customer) => (
-                <option key={customer.id} value={customer.id}>
-                  {customer.displayName} · {customer.businessName}
-                </option>
-              ))}
-            </select>
+            {customers.length > 1 && (
+              <>
+                <label className={styles.fieldLabel} htmlFor="workspace-selector">
+                  Choose a Fairwind workspace
+                </label>
+                <select
+                  id="workspace-selector"
+                  className={styles.select}
+                  value={customerId}
+                  onChange={(event) => resetForCustomer(event.target.value)}
+                  disabled={loading || profilesLoading || Boolean(profileError)}
+                >
+                  {customers.map((customer) => (
+                    <option key={customer.id} value={customer.id}>
+                      {customer.displayName} · {customer.businessName}
+                    </option>
+                  ))}
+                </select>
+              </>
+            )}
 
             <div className={styles.customerCard}>
               <div className={styles.avatar} aria-hidden="true">
@@ -606,30 +1007,54 @@ export function SupportAgentConsole({ demoMode, role }: Props) {
               <div>
                 <strong>{activeCustomer.displayName}</strong>
                 <span>{activeCustomer.businessName}</span>
+                <span>
+                  Plan {activeCustomer.tier ?? "not available"} ·{" "}
+                  {activeCustomer.subscriptionStatus ?? "status unavailable"} ·{" "}
+                  {activeCustomer.seatLimit === null ||
+                  activeCustomer.seatLimit === undefined
+                    ? "seat limit unavailable"
+                    : `${activeCustomer.seatLimit} seats`}
+                </span>
+                <span>
+                  Add-ons: {activeCustomer.addOns?.length
+                    ? activeCustomer.addOns.join(", ")
+                    : "none listed"}
+                </span>
               </div>
             </div>
+            {profileError && (
+              <p className={styles.voiceError} role="alert">
+                {profileError}
+              </p>
+            )}
 
             <div className={styles.contextDivider} />
             <p className={styles.sectionEyebrow}>ORCHESTRATION</p>
             <ol className={styles.toolList}>
               {[
-                ["identity", "Identity check"],
-                ["subscription", "Subscription tier"],
-                ["contract", "Contract status"],
+                ["identity", "Verify signed-in membership"],
+                ["subscription", "Read subscription"],
+                ["contract", "Simulated contract check"],
               ].map(([tool, label], index) => {
                 const step = toolSteps.find((item) => item.tool === tool);
+                const sessionContextLoaded =
+                  !profilesLoading &&
+                  !profileError &&
+                  (tool === "subscription" || tool === "contract");
+                const complete =
+                  step?.status === "complete" || sessionContextLoaded;
                 return (
                   <li className={styles.toolItem} key={tool}>
                     <span
                       className={`${styles.toolNumber} ${
-                        step?.status === "complete"
+                        complete
                           ? styles.toolNumberComplete
                           : step?.status === "failed"
                             ? styles.toolNumberFailed
                             : ""
                       }`}
                     >
-                      {step?.status === "complete"
+                      {complete
                         ? "✓"
                         : step?.status === "failed"
                           ? "!"
@@ -639,9 +1064,15 @@ export function SupportAgentConsole({ demoMode, role }: Props) {
                       <strong>{label}</strong>
                       <small>
                         {step?.summary ??
-                          (step?.status === "skipped"
-                            ? "Awaiting verification"
-                            : "Runs with each request")}
+                          (sessionContextLoaded
+                            ? tool === "subscription"
+                              ? "Loaded for this session"
+                              : "Simulation loaded for this session"
+                            : step?.status === "skipped"
+                              ? "Awaiting verification"
+                              : tool === "identity"
+                                ? "Verified on each request"
+                                : "Loading session context")}
                       </small>
                     </span>
                     {step?.status === "running" && (
@@ -652,36 +1083,12 @@ export function SupportAgentConsole({ demoMode, role }: Props) {
               })}
             </ol>
 
-            {demoMode && (
-              <>
-                <div className={styles.contextDivider} />
-                <label className={styles.fieldLabel} htmlFor="failure-scenario">
-                  Demo resilience scenario
-                </label>
-                <select
-                  id="failure-scenario"
-                  className={styles.select}
-                  value={simulation}
-                  onChange={(event) => setSimulation(event.target.value)}
-                  disabled={loading}
-                >
-                  <option value="none">Normal request</option>
-                  <option value="tool_failure">Simulate tool outage</option>
-                  <option value="llm_timeout">Simulate model timeout</option>
-                  <option value="llm_rate_limit">Simulate model rate limit</option>
-                </select>
-                <p className={styles.fieldHint}>
-                  Failure controls are available only in the local development
-                  demo.
-                </p>
-              </>
-            )}
-
             <div className={styles.disclaimer}>
               <span aria-hidden="true">i</span>
               <p>
-                These fixtures and policies are examples. No production customer
-                records are read or changed.
+                {profileError
+                  ? "The configured profile source could not be loaded. Requests are disabled until it is available."
+                  : "Subscription and CRM data are read-only. Project quick actions provide local insights or unsent drafts; contract checks and account actions remain simulated, with no database writes."}
               </p>
             </div>
           </aside>
@@ -761,12 +1168,33 @@ export function SupportAgentConsole({ demoMode, role }: Props) {
                             <span className={styles.escalatedLabel}>Human review</span>
                           )}
                         </div>
-                        <p>
-                          {item.content}
+                        <div className={styles.messageText}>
+                          {item.role === "assistant" ? (
+                            item.workspaceData?.length ? null : (
+                              <ReactMarkdown>{item.content}</ReactMarkdown>
+                            )
+                          ) : (
+                            <p>{item.content}</p>
+                          )}
                           {item.status === "streaming" && (
                             <span className={styles.cursor} aria-hidden="true" />
                           )}
-                        </p>
+                        </div>
+                        {item.workspaceData && item.workspaceData.length > 0 && (
+                          <WorkspaceResultsView
+                            results={item.workspaceData}
+                            disabled={loading || Boolean(profileError)}
+                            onExplore={(prompt, reference, action) => {
+                              setActiveWorkspaceReference(reference);
+                              void sendMessage(
+                                undefined,
+                                prompt,
+                                reference,
+                                action,
+                              );
+                            }}
+                          />
+                        )}
                       </div>
                     </article>
                   ))}
@@ -780,8 +1208,12 @@ export function SupportAgentConsole({ demoMode, role }: Props) {
 
                 {fallbackMessage && (
                   <div className={styles.fallbackNotice} role="status">
-                    <strong>Fallback active</strong>
+                    <strong>Local support mode</strong>
                     <span>{fallbackMessage}</span>
+                    <details>
+                      <summary>Planner diagnostic</summary>
+                      <code>{fallbackReason}</code>
+                    </details>
                   </div>
                 )}
 
@@ -836,7 +1268,7 @@ export function SupportAgentConsole({ demoMode, role }: Props) {
                       }
                       type="button"
                       onClick={handleVoiceControl}
-                      disabled={!voiceSupported && !listening}
+                      disabled={(!voiceSupported && !listening) || profilesLoading || Boolean(profileError)}
                     >
                       <span aria-hidden="true">
                         {listening ? "■" : loading || voiceSpeaking ? "↯" : "●"}
@@ -878,12 +1310,12 @@ export function SupportAgentConsole({ demoMode, role }: Props) {
                     placeholder="Ask about account access, billing, plans, or contract status…"
                     rows={2}
                     maxLength={3000}
-                    disabled={loading}
+                    disabled={loading || profilesLoading || Boolean(profileError)}
                   />
                   <button
                     className={styles.sendButton}
                     type="submit"
-                    disabled={!input.trim() || loading}
+                    disabled={!input.trim() || loading || profilesLoading || Boolean(profileError)}
                     aria-label="Send message"
                   >
                     <span aria-hidden="true">↑</span>
@@ -913,29 +1345,32 @@ export function SupportAgentConsole({ demoMode, role }: Props) {
                   </div>
 
                   <div className={styles.metricsGrid}>
-                    <div>
-                      <span>Latency</span>
-                      <strong>{metrics.latencyMs ? `${metrics.latencyMs} ms` : "—"}</strong>
-                    </div>
-                    <div>
-                      <span>Est. cost</span>
-                      <strong>{formatCost(metrics.estimatedCostUsd)}</strong>
-                    </div>
-                    <div>
-                      <span>Tokens in</span>
-                      <strong>{metrics.inputTokens || "—"}</strong>
-                    </div>
-                    <div>
-                      <span>Tokens out</span>
-                      <strong>{metrics.outputTokens || "—"}</strong>
-                    </div>
+                    <MetricCard
+                      label="Latency"
+                      value={metrics.latencyMs ? `${metrics.latencyMs} ms` : "—"}
+                    />
+                    <MetricCard
+                      label="Est. cost"
+                      value={formatCost(metrics.estimatedCostUsd)}
+                    />
+                    <MetricCard
+                      label="Tokens in"
+                      value={metrics.inputTokens ? String(metrics.inputTokens) : "—"}
+                    />
+                    <MetricCard
+                      label="Embedding tokens"
+                      value={String(metrics.embeddingTokens ?? "—")}
+                    />
+                    <MetricCard
+                      label="Tokens out"
+                      value={metrics.outputTokens ? String(metrics.outputTokens) : "—"}
+                    />
                   </div>
 
-                  <div className={styles.traceSection}>
-                    <div className={styles.traceTitle}>
-                      <h3>Execution steps</h3>
-                      <span>{toolSteps.length ? `${toolSteps.length} steps` : "Waiting"}</span>
-                    </div>
+                  <TraceSection
+                    title="Execution steps"
+                    detail={toolSteps.length ? `${toolSteps.length} steps` : "Waiting"}
+                  >
                     {toolSteps.length === 0 ? (
                       <p className={styles.emptyTrace}>
                         Send a message to see live tool progress.
@@ -968,26 +1403,39 @@ export function SupportAgentConsole({ demoMode, role }: Props) {
                         ))}
                       </ol>
                     )}
-                  </div>
+                  </TraceSection>
 
-                  <div className={styles.traceSection}>
-                    <div className={styles.traceTitle}>
-                      <h3>Grounding & retrieval</h3>
-                      <span>{trace ? formatConfidence(trace.confidence) : "—"}</span>
-                    </div>
+                  <TraceSection
+                    title="Grounding & retrieval"
+                    detail={trace ? formatConfidence(trace.confidence) : "—"}
+                  >
                     {trace ? (
                       <>
                         <p className={styles.traceSubtext}>
-                          {trace.grounding.verified
-                            ? `Verified · threshold ${formatConfidence(trace.confidenceThreshold)}`
-                            : "No sufficiently relevant policy match"}
+                          {trace.policySource === "not searched"
+                            ? "No policy search needed for this response"
+                            : trace.grounding.verified
+                              ? `Verified · threshold ${formatConfidence(trace.confidenceThreshold)}`
+                              : "No sufficiently relevant policy match"}
                         </p>
                         <p className={styles.traceSource}>{trace.policySource}</p>
                         {trace.retrievedDocuments.length > 0 ? (
                           <ul className={styles.policyList}>
                             {trace.retrievedDocuments.map((document) => (
                               <li key={document.id}>
-                                <span>{document.title}</span>
+                                <span>
+                                  {document.sourceUrl ? (
+                                    <a
+                                      href={document.sourceUrl}
+                                      target="_blank"
+                                      rel="noreferrer"
+                                    >
+                                      {document.title}
+                                    </a>
+                                  ) : (
+                                    document.title
+                                  )}
+                                </span>
                                 <strong>{formatConfidence(document.score)}</strong>
                               </li>
                             ))}
@@ -1008,13 +1456,20 @@ export function SupportAgentConsole({ demoMode, role }: Props) {
                         Policy matches and confidence appear after retrieval.
                       </p>
                     )}
-                  </div>
+                  </TraceSection>
 
-                  <div className={styles.traceSection}>
-                    <div className={styles.traceTitle}>
-                      <h3>Prompt trace</h3>
-                      <span>{trace?.model ?? metrics.model}</span>
-                    </div>
+                  <TraceSection
+                    title="Prompt trace"
+                    detail={trace?.model ?? metrics.model}
+                  >
+                    {trace?.agentPlan && (
+                      <p className={styles.traceSubtext}>
+                        Route:{" "}
+                        {trace.agentPlan.tools.length
+                          ? trace.agentPlan.tools.join(" -> ")
+                          : trace.agentPlan.responseMode}
+                      </p>
+                    )}
                     <ul className={styles.promptList}>
                       {(trace?.promptTrace ?? [
                         "Retrieved policy is the source of truth.",
@@ -1024,10 +1479,14 @@ export function SupportAgentConsole({ demoMode, role }: Props) {
                         <li key={item}>{item}</li>
                       ))}
                     </ul>
-                  </div>
+                  </TraceSection>
                   {trace?.warning && (
                     <p className={styles.warningNote}>
-                      Vector database unavailable; local policy fallback used.
+                      {trace.warning === "local_vector_index_empty"
+                        ? "No local semantic index found; the demo policy fallback is active. Ingest the customer-facing documents to enable semantic retrieval."
+                        : trace.warning === "embedding_provider_not_configured"
+                          ? "No embedding provider is configured; the demo policy fallback is active."
+                          : "Vector retrieval is unavailable; the demo policy fallback is active."}
                     </p>
                   )}
                 </aside>

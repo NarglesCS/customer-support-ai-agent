@@ -1,7 +1,11 @@
 import "server-only";
 
+import { createSupabaseServerClient } from "@/lib/supabase/server";
+
 export type SupportAgentRequestContext = {
   demoMode: boolean;
+  sessionId: string;
+  userId: string;
 };
 
 function isSameOrigin(request: Request) {
@@ -49,14 +53,26 @@ export async function getSupportAgentRequestContext(
     };
   }
 
-  if (process.env.NODE_ENV === "production") {
+  const supabase = await createSupabaseServerClient();
+  const { data, error } = await supabase.auth.getClaims();
+  if (error && error.name !== "AuthSessionMissingError") throw error;
+  if (
+    typeof data?.claims?.sub !== "string" ||
+    typeof data.claims.session_id !== "string"
+  ) {
     return {
       response: Response.json(
-        { error: "Production support-agent access requires authentication." },
-        { status: 503, headers: { "Cache-Control": "no-store" } },
+        { error: "Sign in with your Fairwind account to use the support agent." },
+        { status: 401, headers: { "Cache-Control": "no-store" } },
       ),
     };
   }
 
-  return { context: { demoMode: true } };
+  return {
+    context: {
+      demoMode: process.env.NODE_ENV !== "production",
+      sessionId: data.claims.session_id,
+      userId: data.claims.sub,
+    },
+  };
 }

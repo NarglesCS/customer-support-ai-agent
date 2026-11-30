@@ -3,6 +3,13 @@
 const MAX_MESSAGE_LENGTH = 3000;
 const MAX_HISTORY_ITEMS = 12;
 const MAX_HISTORY_MESSAGE_LENGTH = 2000;
+const MAX_WORKSPACE_RECORD_NUMBER = 99_999_999;
+const WORKSPACE_PROJECT_ACTIONS = new Set([
+  "summarize",
+  "attention",
+  "next_step",
+  "draft_update",
+]);
 const CUSTOMER_IDS = new Set([
   "demo-cedarline",
   "demo-harbor",
@@ -20,7 +27,10 @@ function isRecord(value) {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
-function validateSupportAgentRequest(input, { allowSimulation = false } = {}) {
+function validateSupportAgentRequest(
+  input,
+  { allowSimulation = false, customerIds } = {},
+) {
   if (!isRecord(input)) {
     return { ok: false, error: "The support request is invalid." };
   }
@@ -35,7 +45,10 @@ function validateSupportAgentRequest(input, { allowSimulation = false } = {}) {
       error: `Enter a message of ${MAX_MESSAGE_LENGTH} characters or fewer.`,
     };
   }
-  if (!CUSTOMER_IDS.has(customerId)) {
+  const allowedCustomerIds = Array.isArray(customerIds)
+    ? new Set(customerIds)
+    : CUSTOMER_IDS;
+  if (!allowedCustomerIds.has(customerId)) {
     return { ok: false, error: "Choose a valid sample customer." };
   }
 
@@ -52,6 +65,36 @@ function validateSupportAgentRequest(input, { allowSimulation = false } = {}) {
     )
   ) {
     return { ok: false, error: "The conversation history is invalid." };
+  }
+
+  let workspaceReference;
+  if (input.workspaceReference !== undefined && input.workspaceReference !== null) {
+    const reference = input.workspaceReference;
+    if (
+      !isRecord(reference) ||
+      !["projects", "leads"].includes(reference.recordType) ||
+      !Number.isSafeInteger(reference.recordNumber) ||
+      reference.recordNumber < 1 ||
+      reference.recordNumber > MAX_WORKSPACE_RECORD_NUMBER
+    ) {
+      return { ok: false, error: "The workspace record reference is invalid." };
+    }
+    workspaceReference = {
+      recordType: reference.recordType,
+      recordNumber: reference.recordNumber,
+    };
+  }
+
+  let workspaceAction;
+  if (input.workspaceAction !== undefined && input.workspaceAction !== null) {
+    if (
+      typeof input.workspaceAction !== "string" ||
+      !WORKSPACE_PROJECT_ACTIONS.has(input.workspaceAction) ||
+      workspaceReference?.recordType !== "projects"
+    ) {
+      return { ok: false, error: "The project quick action is invalid." };
+    }
+    workspaceAction = input.workspaceAction;
   }
 
   const simulation =
@@ -72,6 +115,8 @@ function validateSupportAgentRequest(input, { allowSimulation = false } = {}) {
         content: content.trim(),
       })),
       message,
+      ...(workspaceReference ? { workspaceReference } : {}),
+      ...(workspaceAction ? { workspaceAction } : {}),
       simulation,
     },
   };

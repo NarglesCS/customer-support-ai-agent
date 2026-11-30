@@ -2,6 +2,11 @@ type SupportAgentRequest = {
   customerId: string;
   history: Array<{ role: "user" | "assistant"; content: string }>;
   message: string;
+  workspaceReference?: {
+    recordType: "projects" | "leads";
+    recordNumber: number;
+  };
+  workspaceAction?: "summarize" | "attention" | "next_step" | "draft_update";
   simulation: "none" | "tool_failure" | "llm_timeout" | "llm_rate_limit";
 };
 
@@ -15,7 +20,7 @@ declare const agentValidation: {
   MAX_MESSAGE_LENGTH: number;
   validateSupportAgentRequest(
     input: unknown,
-    options?: { allowSimulation?: boolean },
+    options?: { allowSimulation?: boolean; customerIds?: string[] },
   ): SupportAgentValidation;
 };
 

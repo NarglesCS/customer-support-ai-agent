@@ -1,8 +1,115 @@
 # Customer Support AI Agent
 
-A standalone Next.js demo for grounded customer support across streaming chat
-and browser voice. It includes a policy retrieval layer, multi-step mock tools,
-resilient local answers, and a live observability drawer.
+An authenticated Fairwind support-agent prototype built with Next.js. It
+combines local-first intent routing, optional Gemini planning and response
+composition, customer-policy retrieval, read-only workspace lookups, and
+streaming chat and browser voice.
+
+## Architecture
+
+```mermaid
+flowchart LR
+  browser["Browser UI<br/>Chat and voice"] --> api["Next.js API<br/>Auth, validation, SSE"]
+  api --> core["Agent core<br/>Local routing and orchestration"]
+  core --> local["Deterministic local responses"]
+  core -. "when needed" .-> gemini["Gemini<br/>Intent, bounded planning, composition"]
+  core --> tools["Server-side tool adapters"]
+  tools --> crm["Supabase<br/>RLS-protected, read-only CRM RPCs"]
+  tools --> rag["Published Markdown<br/>Offline or semantic retrieval"]
+  tools --> simulated["Simulated account actions"]
+  local --> response["Structured response decision"]
+  gemini --> response
+  tools --> response
+  response --> api
+  api --> browser
+```
+
+`src/app` contains the browser experience. `POST /api/support/agent` checks
+request origin and authentication, validates bounded JSON, and streams
+Server-Sent Events. `src/lib/support/agent-core.js` handles deterministic
+routes first; for other non-sensitive requests, Gemini can classify intent and
+choose from a bounded tool allowlist. The server executes the selected tools,
+applies authorization and response-safety checks, then uses Gemini or a local
+renderer to produce the answer. A model's route or tool choice never grants
+access.
+
+The main implementation areas are:
+
+| Area | Responsibility |
+| --- | --- |
+| `src/app/support-agent/` | Chat, voice, workspace result cards, quick actions, and live traces |
+| `src/app/api/support/agent/route.ts` | Origin/auth checks, request limits, workspace profile loading, and SSE |
+| `src/lib/support/agent-core.js` | Local routing, model planning, tool orchestration, and response decisions |
+| `src/lib/support/agent.server.ts` and `agent-crm.js` | Server-only providers, identity checks, and workspace data adapters |
+| `src/lib/support/agent-documents.js`, `agent-rag.js`, `agent-vector-store.js` | Markdown approval, chunking, retrieval, and local index |
+| `knowledge-base/customer-facing/` and `scripts/ingest-support-agent-markdown.mjs` | Curated corpus and embedding ingestion |
+| `supabase/migrations/` | Read-only workspace RPCs and supporting database changes |
+
+## Retrieval and chunking
+
+Only Markdown with frontmatter `title`, `audience: customer`, and
+`status: published` enters the customer-facing corpus. Internal or draft
+content is skipped. `module` and an HTTPS `source_url` are optional metadata.
+
+Chunking is heading-first, then word-bounded:
+
+- Each Markdown heading starts a new section; chunks never cross a heading
+  boundary, and heading text remains in the chunk.
+- Long sections are split into at most **360 whitespace-delimited words** with
+  a **60-word overlap** between adjacent chunks. Short sections stay short.
+- Chunk IDs are deterministic from the source path and chunk sequence, and
+  source metadata is retained for citations.
+
+The heading boundary keeps unrelated topics from blending; the overlap
+preserves context when a passage crosses a size limit. This is intentionally a
+simple word-based strategy, not model-token-aware chunking, so actual token
+counts vary with the text.
+
+With Gemini configured, ingestion embeds approved chunks using
+`gemini-embedding-001` (1536 dimensions) and stores them in
+`.local-data/support-agent-vectors.json`. At query time, the agent embeds the
+query, ranks by cosine similarity, and returns at most six matches. Tier
+filtering happens after that retrieval limit, so fewer than six eligible
+documents may remain. Without Gemini, published Markdown can still be searched
+with local 384-dimensional hashed vectors and lexical overlap. The local JSON
+index avoids operating a separate vector database, but requires rebuilding or
+deploying the index with the application. Vercel builds include the reviewed
+snapshot at `deployment-data/support-agent-vectors.json`.
+
+The final grounding check combines a fixed similarity threshold with normalized
+query-term overlap. Similarity is a retrieval heuristic, not a calibrated
+probability or a claim-by-claim verification of generated text.
+
+## Trust boundaries and trade-offs
+
+- **Workspace data stays server-side.** Supabase Auth verifies the signed-in
+  user; active workspace membership and RLS-protected RPCs scope read-only
+  project and lead lookups. Workspace IDs are not sent to the browser. CRM
+  records and CRM-derived answers are excluded from Gemini prompts and
+  model-visible conversation history.
+- **Local-first means less model use, not less authorization.** Greetings,
+  known CRM requests, project quick actions, and sensitive handoffs can use
+  deterministic local paths. Gemini helps with ambiguous intent and support
+  guidance, but server checks remain authoritative.
+- **RAG does not contain chat history or CRM records.** Recent non-CRM chat
+  history may help Gemini plan and compose a response; it is separate from the
+  indexed support documents.
+- **Some actions are simulations only.** Subscription fields are read-only;
+  contract checks and account actions are simulated. Project and lead records
+  are not created, edited, or deleted, and customer-update text is only a
+  draft.
+- **Session account context is process-local.** Subscription and simulated
+  contract context is cached by authenticated session and workspace, while
+  membership is rechecked on each request. The cache expires after 24 hours of
+  inactivity and is not shared across application instances.
+- **Retrieval is deliberately bounded.** The top-six limit controls prompt
+  size and cost but can omit a relevant lower-ranked document; the fixed
+  grounding check reduces risk without proving every statement.
+
+This is a prototype, not a production-hardened support system. Before
+production use, add request rate limits, review Gemini data-retention settings,
+verify the policies and database permissions for each environment, and
+evaluate retrieval quality.
 
 ## Run locally
 
@@ -10,13 +117,39 @@ Requirements: Node.js 20.9 or later and npm.
 
 ```sh
 npm install
+```
+
+Copy `.env.example` to `.env.local` (in PowerShell:
+`Copy-Item .env.example .env.local`). Configure
+`NEXT_PUBLIC_SUPABASE_URL` and `NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY` for
+Fairwind sign-in and authenticated workspace reads. Gemini is optional; set
+`SUPPORT_AGENT_GEMINI_API_KEY` to enable Gemini classification, planning,
+composition, and semantic query embeddings. Keep Gemini credentials
+server-side; never add a `NEXT_PUBLIC_` prefix.
+
+```sh
 npm run dev
 ```
 
-Open [http://localhost:3000](http://localhost:3000). The demo works without
-provider credentials. To enable optional providers, copy `.env.example` to
-`.env.local` (in PowerShell: `Copy-Item .env.example .env.local`) and set the
-server-only values described in the guide.
+Open [http://localhost:3000](http://localhost:3000). Without Gemini, the local
+router and offline policy retrieval remain available.
+
+To inspect the approved Markdown files and chunk counts without making API
+requests:
+
+```sh
+npm run support:agent:ingest -- --dry-run
+```
+
+To create or refresh the local vector index, configure the Gemini key and run:
+
+```sh
+npm run support:agent:ingest
+```
+
+Ingestion replaces stale chunks only in the `customer-facing-markdown` corpus.
+The path can be overridden with `SUPPORT_AGENT_LOCAL_INDEX_PATH`; Gemini model
+names and optional cost rates are listed in `.env.example`.
 
 ## Validate
 
@@ -26,12 +159,7 @@ npm run typecheck
 npm run build
 ```
 
-See [docs/support-agent.md](docs/support-agent.md) for architecture, optional
-Qdrant/OpenAI configuration, safety limits, and deployment requirements.
-
-## Demo boundary
-
-All customer records, policies, and account actions are synthetic. Simulated
-actions never modify an account. The application deliberately disables its API
-in production until an authentication layer is added; do not expose an
-OpenAI-backed demo endpoint publicly without access control and rate limits.
+See [docs/support-agent.md](docs/support-agent.md) for detailed setup,
+authentication and database requirements, deployment notes, and safety
+behavior. Customer-policy files are curated snapshots of public-source
+information and are not automatically synchronized.

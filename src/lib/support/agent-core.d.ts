@@ -5,6 +5,8 @@ type SupportAgentPolicy = {
   summary: string;
   minTier: string;
   score: number;
+  sourcePath?: string | null;
+  sourceUrl?: string | null;
 };
 
 type SupportAgentHistoryMessage = {
@@ -12,7 +14,79 @@ type SupportAgentHistoryMessage = {
   content: string;
 };
 
+type SupportAgentResponseDecision = {
+  kind: string;
+  needsHumanReview: boolean;
+  allowDynamicResponse: boolean;
+  guidance: string;
+  availablePolicyTopics?: string[];
+};
+
+type SupportAgentWorkspaceTask = {
+  title: string;
+  description: string | null;
+  dueOn: string | null;
+  status: "todo" | "in_progress" | "blocked";
+  kind: "activity" | "milestone";
+};
+
+type SupportAgentWorkspaceRecord = Record<
+  string,
+  string | number | null | SupportAgentWorkspaceTask[]
+>;
+
+type SupportAgentWorkspaceData = {
+  recordType: "projects" | "leads";
+  totalCount: number;
+  truncated: boolean;
+  records: SupportAgentWorkspaceRecord[];
+  source: "authenticated";
+};
+
+type SupportAgentWorkspaceReference = {
+  recordType: "projects" | "leads";
+  recordNumber: number;
+};
+
+type SupportAgentProjectQuickAction =
+  | "summarize"
+  | "attention"
+  | "next_step"
+  | "draft_update";
+
+type SupportAgentSessionAccountContext = {
+  subscription: {
+    tier: string;
+    status: string | null;
+    seatLimit: number | null;
+    addOns: string[];
+    source: "authenticated";
+  } | null;
+  contract: {
+    status: string;
+    renewalDate: string | null;
+    source: "simulation";
+  } | null;
+};
+
+type SupportAgentIntent = {
+  route:
+    | "workspace_data"
+    | "workspace_write"
+    | "account_data"
+    | "account_action"
+    | "support_guidance"
+    | "general"
+    | "other";
+  kind: "workspace_data" | "workspace_write" | "other";
+  recordType?: "projects" | "leads" | "both";
+  model: string;
+  inputTokens: number | null;
+  outputTokens: number | null;
+};
+
 type SupportAgentContext = {
+  accountSpecific?: boolean;
   action: unknown;
   actionError: boolean;
   confidence: number;
@@ -24,7 +98,10 @@ type SupportAgentContext = {
   identity: unknown;
   message: string;
   policy: SupportAgentPolicy | null;
+  responseDecision: SupportAgentResponseDecision;
+  responseMode?: "answer" | "clarify" | "discovery";
   subscription: unknown;
+  workspaceData?: SupportAgentWorkspaceData[];
 };
 
 type SupportAgentTools = {
@@ -50,6 +127,16 @@ type SupportAgentTools = {
     actionType: string,
     options?: { simulation?: string; signal?: AbortSignal },
   ): Promise<{ label: string; reference: string }>;
+  searchWorkspaceProjects(
+    customerId: string,
+    searchQuery: string,
+    options?: { signal?: AbortSignal },
+  ): Promise<SupportAgentWorkspaceData>;
+  searchWorkspaceLeads(
+    customerId: string,
+    searchQuery: string,
+    options?: { signal?: AbortSignal },
+  ): Promise<SupportAgentWorkspaceData>;
 };
 
 type SupportAgentPolicyTools = {
@@ -57,7 +144,27 @@ type SupportAgentPolicyTools = {
   classifyRequestedAction(message: string): string | null;
   estimateTokens(value: string): number;
   formatLocalAnswer(context: SupportAgentContext): string;
+  formatWorkspaceProjectQuickAction(
+    action: SupportAgentProjectQuickAction,
+    results: SupportAgentWorkspaceData[],
+    today: string,
+  ): string;
+  getRequestedActionPolicy(actionType: string | null): {
+    executionMode: "simulation" | "human_review";
+    requiresAccountContext: boolean;
+    requiresOwnerVerification: boolean;
+    requiresSubscription: boolean;
+    requiresActiveContract: boolean;
+    requiresHumanReview: boolean;
+    requiredTools: readonly string[];
+  } | null;
+  isProjectCreationGapDocument(policy: unknown): boolean;
+  isProjectCreationQuestion(message: string): boolean;
+  isCapabilitiesQuestion?(message: string): boolean;
+  isSimpleGreeting(message: string): boolean;
   isSensitiveRequest(message: string): boolean;
+  isWorkspaceCrmDataRequest?(message: string): boolean;
+  isWorkspaceCrmWriteRequest?(message: string): boolean;
   verifyPolicyGrounding(
     query: string,
     policy: SupportAgentPolicy | null,
@@ -68,8 +175,11 @@ type RunSupportAgentInput = {
   customerId: string;
   history?: SupportAgentHistoryMessage[];
   message: string;
+  sessionAccountContext?: SupportAgentSessionAccountContext | null;
   signal?: AbortSignal;
   simulation?: string;
+  workspaceReference?: SupportAgentWorkspaceReference;
+  workspaceAction?: SupportAgentProjectQuickAction;
 };
 
 type RunSupportAgentDependencies = {
@@ -88,11 +198,26 @@ type RunSupportAgentDependencies = {
         model?: string;
       }>)
     | null;
+  plan?:
+    | ((input: {
+        completedSteps: Array<{ tool: string; result: unknown }>;
+        history: SupportAgentHistoryMessage[];
+        intentRoute: SupportAgentIntent["route"] | null;
+        message: string;
+        signal?: AbortSignal;
+      }) => Promise<unknown>)
+    | null;
   emit?: (event: unknown) => void | Promise<void>;
   estimateCost?: (tokens: {
+    embeddingTokens: number | null;
     inputTokens: number;
     outputTokens: number;
   }) => number | null;
+  classifySupportIntent?: (
+    message: string,
+    signal?: AbortSignal,
+  ) => Promise<SupportAgentIntent>;
+  dataMode?: "demo" | "authenticated";
   model?: string;
   now?: () => number;
   policyTools: SupportAgentPolicyTools;
@@ -102,6 +227,7 @@ type RunSupportAgentDependencies = {
     options: { signal?: AbortSignal },
   ) => Promise<{
     documents: SupportAgentPolicy[];
+    embeddingTokens?: number | null;
     source: string;
     warning?: string | null;
   }>;
@@ -118,6 +244,7 @@ declare function runSupportAgent(
   escalated?: boolean;
   metrics?: {
     estimatedCostUsd: number | null;
+    embeddingTokens: number | null;
     inputTokens: number;
     latencyMs: number;
     model: string;
