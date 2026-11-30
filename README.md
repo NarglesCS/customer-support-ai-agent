@@ -10,30 +10,50 @@ are simulations.
 
 ```mermaid
 flowchart LR
-  UI["Browser"] --> API["API"]
-  API --> Gates
+  Browser --> API --> Agent
+  Agent --> Gemini
+  Agent --> Tools
+  Gemini --> Tools
+  Tools --> Data["CRM / docs / sim"]
+```
 
-  subgraph CORE["Agent core"]
-    direction TB
-    Gates["Local gates"]
-    Classify["Gemini route"]
-    Plan["Gemini plan"]
-    Guard["Plan guard"]
-    Run["Run tools"]
-    Decide["Decision"]
-    Answer["Answer"]
+### Agent request sequence
 
-    Gates -->|"Model"| Classify
-    Classify --> Plan --> Guard --> Run
-    Gates -->|"Local action"| Run
-    Gates -->|"No tool"| Decide
-    Run --> Decide --> Answer
-    Run -. "Re-plan" .-> Plan
+```mermaid
+sequenceDiagram
+  participant Core
+  participant Gemini
+  participant Tools
+
+  Core->>Core: Local gates
+  alt Model route
+    Core->>Gemini: Classify
+    Gemini-->>Core: Route
+    Core->>Gemini: Plan
+    Gemini-->>Core: Tool list
+    Core->>Core: Validate plan
+    loop If tools selected
+      Core->>Tools: Execute next
+      Tools-->>Core: Result
+      opt More steps needed
+        Core->>Gemini: Re-plan
+        Gemini-->>Core: Next plan
+        Core->>Core: Validate plan
+      end
+    end
+  else Local action or response
+    opt Tool needed
+      Core->>Tools: Guarded action
+      Tools-->>Core: Result
+    end
   end
-
-  Run --> Data["CRM / docs / demo"]
-  Data --> Decide
-  Answer --> API
+  Core->>Core: Response decision
+  alt Gemini can compose
+    Core->>Gemini: Compose
+    Gemini-->>Core: Answer tokens
+  else Local response
+    Core->>Core: Render fallback
+  end
 ```
 
 ### How the agent processes a request
